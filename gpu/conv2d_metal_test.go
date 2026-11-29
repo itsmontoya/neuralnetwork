@@ -337,6 +337,12 @@ func Test_Conv2D_Metal_SpecialValues(t *testing.T) {
 			wShape:  []int64{4, 2, 3, 3},
 			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
 		},
+		{
+			name:    "1x1_fast_path_odd_K_and_0xInf",
+			inShape: []int64{2, 19, 5, 7}, // C_out=11, C_in=19, spatial=35 (none div by 4/32/64)
+			wShape:  []int64{11, 19, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+		},
 	}
 
 	for _, tc := range cases {
@@ -360,6 +366,11 @@ func Test_Conv2D_Metal_SpecialValues(t *testing.T) {
 			inData[0] = nan
 			inData[int(tc.inShape[3])-1] = inf
 			inData[int(tc.inShape[2]*tc.inShape[3])-1] = neg
+			// Also exercise 0 * Inf = NaN on output channel 1 (input channel 0 weight = 0).
+			if tc.wShape[0] >= 2 {
+				var cInKernel = int(tc.wShape[1] * tc.wShape[2] * tc.wShape[3])
+				wData[cInKernel] = 0.0
+			}
 
 			var (
 				inTensor  = requireTensor(t, dev, tc.inShape...)
@@ -648,5 +659,317 @@ func Test_Conv2D_Metal_ConcurrentStress(t *testing.T) {
 	close(errCh)
 	for e := range errCh {
 		t.Fatalf("concurrent Conv2D worker failed: %v", e)
+	}
+}
+
+func Test_Conv2D_Metal_1x1FastPath_Parity(t *testing.T) {
+	var (
+		dev = requireMetalDevice(t)
+		ctx = context.Background()
+	)
+	type testcase struct {
+		name    string
+		inShape []int64
+		wShape  []int64
+		cfg     Conv2DConfig
+		withB   bool
+	}
+	var cases = []testcase{
+		{
+			name:    "resnet_reduce_N8_256x56x56_64_nobias",
+			inShape: []int64{8, 256, 56, 56},
+			wShape:  []int64{64, 256, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   false,
+		},
+		{
+			name:    "resnet_expand_N8_64x56x56_256_bias",
+			inShape: []int64{8, 64, 56, 56},
+			wShape:  []int64{256, 64, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   true,
+		},
+		{
+			name:    "resnet_b16_256x28x28_64_nobias",
+			inShape: []int64{16, 256, 28, 28},
+			wShape:  []int64{64, 256, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   false,
+		},
+		{
+			name:    "odd_channels_spatial_bias",
+			inShape: []int64{3, 35, 9, 7},
+			wShape:  []int64{67, 35, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   true,
+		},
+		{
+			name:    "odd_channels_spatial_nobias",
+			inShape: []int64{2, 19, 5, 13},
+			wShape:  []int64{37, 19, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   false,
+		},
+		{
+			name:    "threshold_min_8x8x8_bias",
+			inShape: []int64{1, 8, 2, 4},
+			wShape:  []int64{8, 8, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   true,
+		},
+		{
+			name:    "strided_1x1_fallback",
+			inShape: []int64{2, 16, 8, 8},
+			wShape:  []int64{16, 16, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{2, 2}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   true,
+		},
+		{
+			name:    "padded_1x1_fallback",
+			inShape: []int64{2, 16, 6, 6},
+			wShape:  []int64{16, 16, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   true,
+		},
+		{
+			name:    "asymmetric_bottom_right_pad_1x1_fallback",
+			inShape: []int64{2, 16, 6, 6},
+			wShape:  []int64{16, 16, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{0, 0, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1},
+			withB:   false,
+		},
+		{
+			name:    "grouped_1x1_fallback",
+			inShape: []int64{2, 16, 6, 6},
+			wShape:  []int64{16, 8, 1, 1},
+			cfg:     Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 2},
+			withB:   true,
+		},
+	}
+
+	var dtypes = []DType{Float32, Float16, BFloat16}
+
+	for _, tc := range cases {
+		var (
+			outShape, shapeErr = Conv2DShape(tc.inShape, tc.wShape, tc.cfg)
+			inCount            = tc.inShape[0] * tc.inShape[1] * tc.inShape[2] * tc.inShape[3]
+			wCount             = tc.wShape[0] * tc.wShape[1] * tc.wShape[2] * tc.wShape[3]
+			outCount           = outShape[0] * outShape[1] * outShape[2] * outShape[3]
+			inData             = attentionValues(inCount, 311, 1)
+			wData              = attentionValues(wCount, 419, 2)
+			bData              []float32
+		)
+		requireError(t, shapeErr, nil)
+		if tc.withB {
+			bData = attentionValues(tc.wShape[0], 509, 3)
+		}
+
+		for _, dt := range dtypes {
+			t.Run(tc.name+"/"+dt.String(), func(t *testing.T) {
+				var (
+					inTensor  = requireTensor(t, dev, tc.inShape...)
+					wTensor   = requireTensorWithDType(t, dev, dt, tc.wShape...)
+					outTensor = requireTensor(t, dev, outShape...)
+					bTensor   *Tensor
+				)
+				requireError(t, inTensor.Upload(inData), nil)
+				if dt == Float32 {
+					requireError(t, wTensor.Upload(wData), nil)
+				} else {
+					requireError(t, wTensor.UploadFloat32As(wData), nil)
+				}
+				if tc.withB {
+					bTensor = requireTensorWithDType(t, dev, dt, tc.wShape[0])
+					if dt == Float32 {
+						requireError(t, bTensor.Upload(bData), nil)
+					} else {
+						requireError(t, bTensor.UploadFloat32As(bData), nil)
+					}
+				}
+
+				var scope, err = dev.NewScope()
+				requireError(t, err, nil)
+				defer scope.Close()
+				requireError(t, scope.Conv2D(inTensor, wTensor, bTensor, outTensor, tc.cfg), nil)
+				requireError(t, scope.Submit(ctx), nil)
+				requireError(t, scope.Wait(ctx), nil)
+				requireError(t, scope.Close(), nil)
+
+				var got = make([]float32, outCount)
+				requireError(t, outTensor.DownloadInto(got), nil)
+
+				var (
+					effW   = roundToDType(wData, dt)
+					effB   []float32
+					tol    = 5e-5
+					cpuIn  *tensor.Tensor
+					cpuW   *tensor.Tensor
+					cpuB   *tensor.Tensor
+					cpuOut *tensor.Tensor
+					e1     error
+					e2     error
+					e3     error
+				)
+				if tc.withB {
+					effB = roundToDType(bData, dt)
+				}
+				cpuIn, e1 = tensor.FromFloat32(tc.inShape, inData)
+				cpuW, e2 = tensor.FromFloat32(tc.wShape, effW)
+				cpuOut, e3 = tensor.FromFloat32(outShape, make([]float32, outCount))
+				requireError(t, e1, nil)
+				requireError(t, e2, nil)
+				requireError(t, e3, nil)
+				if tc.withB {
+					var eb error
+					cpuB, eb = tensor.FromFloat32([]int64{tc.wShape[0]}, effB)
+					requireError(t, eb, nil)
+				}
+				requireError(t, tensor.Conv2DInto(cpuIn, cpuW, cpuB, cpuOut, tensor.Conv2DConfig{
+					Strides:   tc.cfg.Strides,
+					Dilations: tc.cfg.Dilations,
+					Pads:      tc.cfg.Pads,
+					Groups:    tc.cfg.Groups,
+				}), nil)
+				var cpuVals, e4 = cpuOut.Float32Values()
+				requireError(t, e4, nil)
+				var maxCPU float64
+				for i := range got {
+					var d = math.Abs(float64(got[i]) - float64(cpuVals[i]))
+					if d > maxCPU {
+						maxCPU = d
+					}
+				}
+				if maxCPU > tol {
+					t.Fatalf("%s/%s: max abs err vs tensor.Conv2DInto = %e > %e", tc.name, dt, maxCPU, tol)
+				}
+
+				// Run full independent FP64 reference on moderate shapes; on multi-million-MAC
+				// ResNet shapes check a deterministic strided sample across all batches/tiles
+				// so -race stays well within the default test timeout.
+				if outCount*tc.wShape[1] <= 4_000_000 {
+					var refF64 = refConv2DFP64(inData, tc.inShape, effW, tc.wShape, effB, tc.cfg)
+					var p50, p95, p99, maxErr = conv2DErrorStats(got, refF64)
+					if maxErr > tol {
+						t.Fatalf("%s/%s: max abs err vs FP64 = %e > %e (p50=%e p95=%e p99=%e)", tc.name, dt, maxErr, tol, p50, p95, p99)
+					}
+					t.Logf("%s/%s: n=%d p50=%.3e p95=%.3e p99=%.3e max=%.3e maxCPU=%.3e", tc.name, dt, outCount, p50, p95, p99, maxErr, maxCPU)
+				} else {
+					var (
+						outC    = int(outShape[1])
+						spatial = int(outShape[2] * outShape[3])
+						inC     = int(tc.inShape[1])
+						stride  = int(outCount / 2048)
+						sampleG = make([]float32, 0, 2048)
+						sampleR = make([]float64, 0, 2048)
+					)
+					if stride < 1 {
+						stride = 1
+					}
+					for idx := 0; idx < int(outCount); idx += stride {
+						var (
+							nBatch = idx / (outC * spatial)
+							rem    = idx - nBatch*outC*spatial
+							oc     = rem / spatial
+							s      = rem - oc*spatial
+							sum    float64
+							inBase = nBatch * inC * spatial
+							wBase  = oc * inC
+						)
+						for ic := range inC {
+							sum += float64(inData[inBase+ic*spatial+s]) * float64(effW[wBase+ic])
+						}
+						if effB != nil {
+							sum += float64(effB[oc])
+						}
+						sampleG = append(sampleG, got[idx])
+						sampleR = append(sampleR, sum)
+					}
+					var p50, p95, p99, maxErr = conv2DErrorStats(sampleG, sampleR)
+					if maxErr > tol {
+						t.Fatalf("%s/%s: sampled max abs err vs FP64 = %e > %e (p50=%e p95=%e p99=%e)", tc.name, dt, maxErr, tol, p50, p95, p99)
+					}
+					t.Logf("%s/%s: n=%d (fp64_sample=%d) p50=%.3e p95=%.3e p99=%.3e max=%.3e maxCPU=%.3e", tc.name, dt, outCount, len(sampleG), p50, p95, p99, maxErr, maxCPU)
+				}
+			})
+		}
+	}
+}
+
+func Test_Conv2D_Metal_1x1_ConcurrentStress(t *testing.T) {
+	var (
+		dev      = requireMetalDevice(t)
+		ctx      = context.Background()
+		inShape  = []int64{2, 35, 9, 7}
+		wShape   = []int64{40, 35, 1, 1}
+		cfg      = Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1}
+		outShape = []int64{2, 40, 9, 7}
+		inData   = attentionValues(2*35*9*7, 929, 1)
+		wData    = attentionValues(40*35*1*1, 937, 2)
+		bData    = attentionValues(40, 941, 3)
+		ref      = refConv2DFP64(inData, inShape, wData, wShape, bData, cfg)
+		sharedIn = requireTensor(t, dev, inShape...)
+		sharedW  = requireTensor(t, dev, wShape...)
+		sharedB  = requireTensor(t, dev, 40)
+	)
+	requireError(t, sharedIn.Upload(inData), nil)
+	requireError(t, sharedW.Upload(wData), nil)
+	requireError(t, sharedB.Upload(bData), nil)
+
+	const workers = 8
+	const iters = 16
+	var wg sync.WaitGroup
+	var errCh = make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var dst, err = dev.NewFloat32(outShape)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer dst.Close()
+			var got = make([]float32, 2*40*9*7)
+			for range iters {
+				var scope, sErr = dev.NewScope()
+				if sErr != nil {
+					errCh <- sErr
+					return
+				}
+				if e := scope.Conv2D(sharedIn, sharedW, sharedB, dst, cfg); e != nil {
+					_ = scope.Close()
+					errCh <- e
+					return
+				}
+				if e := scope.Submit(ctx); e != nil {
+					_ = scope.Close()
+					errCh <- e
+					return
+				}
+				if e := scope.Wait(ctx); e != nil {
+					_ = scope.Close()
+					errCh <- e
+					return
+				}
+				if e := scope.Close(); e != nil {
+					errCh <- e
+					return
+				}
+				if e := dst.DownloadInto(got); e != nil {
+					errCh <- e
+					return
+				}
+				var _, _, _, maxErr = conv2DErrorStats(got, ref)
+				if maxErr > 5e-5 {
+					errCh <- ErrInvalid
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent 1x1 Conv2D worker failed: %v", e)
 	}
 }
