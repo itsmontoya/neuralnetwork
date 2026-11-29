@@ -9,11 +9,41 @@ import (
 
 func Benchmark_MatMulInto(b *testing.B) {
 	var tests = []struct {
-		name              string
-		rows, inner, cols int
+		name        string
+		leftShape   []int64
+		rightShape  []int64
+		outputShape []int64
 	}{
-		{name: "M1_1024x4096", rows: 1, inner: 1024, cols: 4096},
-		{name: "M32_1024x4096", rows: 32, inner: 1024, cols: 4096},
+		{
+			name:        "M1_1024x4096",
+			leftShape:   []int64{1, 1024},
+			rightShape:  []int64{1024, 4096},
+			outputShape: []int64{1, 4096},
+		},
+		{
+			name:        "M32_1024x4096",
+			leftShape:   []int64{32, 1024},
+			rightShape:  []int64{1024, 4096},
+			outputShape: []int64{32, 4096},
+		},
+		{
+			name:        "M32_512x512",
+			leftShape:   []int64{32, 512},
+			rightShape:  []int64{512, 512},
+			outputShape: []int64{32, 512},
+		},
+		{
+			name:        "AttnQK_4x8x32x64x32",
+			leftShape:   []int64{4, 8, 32, 64},
+			rightShape:  []int64{4, 8, 64, 32},
+			outputShape: []int64{4, 8, 32, 32},
+		},
+		{
+			name:        "AttnSV_4x8x32x32x64",
+			leftShape:   []int64{4, 8, 32, 32},
+			rightShape:  []int64{4, 8, 32, 64},
+			outputShape: []int64{4, 8, 32, 64},
+		},
 	}
 
 	for _, tt := range tests {
@@ -23,13 +53,13 @@ func Benchmark_MatMulInto(b *testing.B) {
 				err                 error
 			)
 
-			if left, err = tensor.FromFloat32([]int64{int64(tt.rows), int64(tt.inner)}, matrixProductBenchmarkValues(tt.rows*tt.inner)); err != nil {
+			if left, err = tensor.FromFloat32(tt.leftShape, matrixProductBenchmarkValues(matrixProductElementCount(tt.leftShape))); err != nil {
 				b.Fatal(err)
 			}
-			if right, err = tensor.FromFloat32([]int64{int64(tt.inner), int64(tt.cols)}, matrixProductBenchmarkValues(tt.inner*tt.cols)); err != nil {
+			if right, err = tensor.FromFloat32(tt.rightShape, matrixProductBenchmarkValues(matrixProductElementCount(tt.rightShape))); err != nil {
 				b.Fatal(err)
 			}
-			if output, err = tensor.New(tensor.Float32, []int64{int64(tt.rows), int64(tt.cols)}); err != nil {
+			if output, err = tensor.New(tensor.Float32, tt.outputShape); err != nil {
 				b.Fatal(err)
 			}
 
@@ -42,6 +72,14 @@ func Benchmark_MatMulInto(b *testing.B) {
 			}
 		})
 	}
+}
+
+func matrixProductElementCount(shape []int64) (count int) {
+	count = 1
+	for _, dim := range shape {
+		count *= int(dim)
+	}
+	return count
 }
 
 func Benchmark_GemmInto(b *testing.B) {
