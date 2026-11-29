@@ -8,6 +8,12 @@ func Standard(left, right, output []float32, rows, inner, cols int) {
 	dispatchStandard(left, right, output, rows, inner, cols)
 }
 
+// StandardSerial multiplies row-major [rows, inner] and [inner, cols] blocks on
+// the caller's goroutine without spawning worker goroutines.
+func StandardSerial(left, right, output []float32, rows, inner, cols int) {
+	dispatchStandardSerial(left, right, output, rows, inner, cols)
+}
+
 // LeftTranspose multiplies transposed [inner, rows] by [inner, cols].
 func LeftTranspose(left, right, output []float32, rows, inner, cols int) {
 	var row, column, contraction, leftOffset, rightOffset, outputOffset int

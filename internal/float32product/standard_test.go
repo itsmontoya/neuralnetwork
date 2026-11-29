@@ -253,6 +253,48 @@ func TestStandardConcurrent(t *testing.T) {
 	}
 }
 
+func TestStandardSerial(t *testing.T) {
+	var tests = []struct {
+		name              string
+		rows, inner, cols int
+	}{
+		{name: "empty_rows", rows: 0, inner: 8, cols: 8},
+		{name: "empty_inner", rows: 4, inner: 0, cols: 8},
+		{name: "empty_cols", rows: 4, inner: 8, cols: 0},
+		{name: "odd_small", rows: 7, inner: 19, cols: 13},
+		{name: "large_packed", rows: 32, inner: 65, cols: 260},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				left       = make([]float32, tt.rows*tt.inner)
+				right      = make([]float32, tt.inner*tt.cols)
+				wantOutput = make([]float32, tt.rows*tt.cols)
+				gotOutput  = make([]float32, tt.rows*tt.cols)
+			)
+			for i := range left {
+				left[i] = float32(i%19-9) * 0.125
+			}
+			for i := range right {
+				right[i] = float32(i%23-11) * 0.125
+			}
+			for i := range gotOutput {
+				gotOutput[i] = float32(math.NaN())
+				wantOutput[i] = float32(math.NaN())
+			}
+
+			Standard(left, right, wantOutput, tt.rows, tt.inner, tt.cols)
+			StandardSerial(left, right, gotOutput, tt.rows, tt.inner, tt.cols)
+			for i := range gotOutput {
+				if math.Float32bits(gotOutput[i]) != math.Float32bits(wantOutput[i]) {
+					t.Fatalf("index %d: got %08x (%g), want %08x (%g)", i, math.Float32bits(gotOutput[i]), gotOutput[i], math.Float32bits(wantOutput[i]), wantOutput[i])
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkStandard(b *testing.B) {
 	var tests = []struct {
 		name              string

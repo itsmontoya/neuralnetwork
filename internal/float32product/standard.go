@@ -47,6 +47,17 @@ func dispatchStandard(left, right, output []float32, rows, inner, cols int) {
 	standardBlockRange(left, right, output, rows, inner, cols, 0, cols)
 }
 
+func dispatchStandardSerial(left, right, output []float32, rows, inner, cols int) {
+	if len(output) == 0 || rows == 0 || cols == 0 {
+		return
+	}
+	if inner == 0 {
+		clear(output)
+		return
+	}
+	standardBlockRange(left, right, output, rows, inner, cols, 0, cols)
+}
+
 func standardColumnWorkerCount(rows, inner, cols int) (workers int) {
 	var (
 		chunks = cols / standardParallelColAlign
