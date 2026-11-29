@@ -1,0 +1,778 @@
+//go:build arm64 && !purego && !race
+
+#include "textflag.h"
+
+// standardTile16ARM64 multiplies 1..4 rows by 16 columns over kc K steps.
+// Accumulators:
+//   row 0: V0..V3
+//   row 1: V4..V7
+//   row 2: V8..V11
+//   row 3: V12..V15
+// Right vector tile: V16..V19
+// Left 4-K vectors:  V20..V23
+// Left broadcasts:   V24..V27
+
+#define STD16_R1_STEP(lane) \
+	VLD1 (R1), [V16.S4, V17.S4, V18.S4, V19.S4]; \
+	ADD R4, R1, R1; \
+	VDUP V20.S[lane], V24.S4; \
+	VFMLA V16.S4, V24.S4, V0.S4; \
+	VFMLA V17.S4, V24.S4, V1.S4; \
+	VFMLA V18.S4, V24.S4, V2.S4; \
+	VFMLA V19.S4, V24.S4, V3.S4
+
+#define STD16_R2_STEP(lane) \
+	STD16_R1_STEP(lane); \
+	VDUP V21.S[lane], V25.S4; \
+	VFMLA V16.S4, V25.S4, V4.S4; \
+	VFMLA V17.S4, V25.S4, V5.S4; \
+	VFMLA V18.S4, V25.S4, V6.S4; \
+	VFMLA V19.S4, V25.S4, V7.S4
+
+#define STD16_R3_STEP(lane) \
+	STD16_R2_STEP(lane); \
+	VDUP V22.S[lane], V26.S4; \
+	VFMLA V16.S4, V26.S4, V8.S4; \
+	VFMLA V17.S4, V26.S4, V9.S4; \
+	VFMLA V18.S4, V26.S4, V10.S4; \
+	VFMLA V19.S4, V26.S4, V11.S4
+
+#define STD16_R4_STEP(lane) \
+	STD16_R3_STEP(lane); \
+	VDUP V23.S[lane], V27.S4; \
+	VFMLA V16.S4, V27.S4, V12.S4; \
+	VFMLA V17.S4, V27.S4, V13.S4; \
+	VFMLA V18.S4, V27.S4, V14.S4; \
+	VFMLA V19.S4, V27.S4, V15.S4
+
+TEXT ·standardTile16ARM64(SB), NOSPLIT, $0-72
+	MOVD left+0(FP), R0
+	MOVD right+8(FP), R1
+	MOVD output+16(FP), R2
+	MOVD leftStride+24(FP), R3
+	MOVD rightStride+32(FP), R4
+	MOVD outputStride+40(FP), R5
+	MOVD kc+48(FP), R6
+	MOVD rows+56(FP), R7
+	MOVD accumulate+64(FP), R8
+
+	LSL $2, R3, R3
+	LSL $2, R4, R4
+	LSL $2, R5, R5
+	LSR $2, R6, R15
+	AND $3, R6, R6
+
+	CMP $4, R7
+	BNE s16_not4
+
+	// 4-row hot path
+	ADD R3, R0, R9
+	ADD R3, R9, R10
+	ADD R3, R10, R11
+	ADD R5, R2, R12
+	ADD R5, R12, R13
+	ADD R5, R13, R14
+
+	CBZ R8, s16_r4_zero
+	VLD1 (R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1 (R12), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VLD1 (R13), [V8.S4, V9.S4, V10.S4, V11.S4]
+	VLD1 (R14), [V12.S4, V13.S4, V14.S4, V15.S4]
+	B s16_r4_k4_check
+s16_r4_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+s16_r4_k4_check:
+	CBZ R15, s16_r4_k1_check
+s16_r4_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	VLD1.P 16(R11), [V23.S4]
+	STD16_R4_STEP(0)
+	STD16_R4_STEP(1)
+	STD16_R4_STEP(2)
+	STD16_R4_STEP(3)
+	SUBS $1, R15, R15
+	BNE s16_r4_k4
+s16_r4_k1_check:
+	CBZ R6, s16_r4_store
+s16_r4_k1:
+	VLD1 (R1), [V16.S4, V17.S4, V18.S4, V19.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	FMOVS.P 4(R11), F27
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VDUP V27.S[0], V27.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V18.S4, V24.S4, V2.S4
+	VFMLA V19.S4, V24.S4, V3.S4
+	VFMLA V16.S4, V25.S4, V4.S4
+	VFMLA V17.S4, V25.S4, V5.S4
+	VFMLA V18.S4, V25.S4, V6.S4
+	VFMLA V19.S4, V25.S4, V7.S4
+	VFMLA V16.S4, V26.S4, V8.S4
+	VFMLA V17.S4, V26.S4, V9.S4
+	VFMLA V18.S4, V26.S4, V10.S4
+	VFMLA V19.S4, V26.S4, V11.S4
+	VFMLA V16.S4, V27.S4, V12.S4
+	VFMLA V17.S4, V27.S4, V13.S4
+	VFMLA V18.S4, V27.S4, V14.S4
+	VFMLA V19.S4, V27.S4, V15.S4
+	SUBS $1, R6, R6
+	BNE s16_r4_k1
+s16_r4_store:
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R2)
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R12)
+	VST1 [V8.S4, V9.S4, V10.S4, V11.S4], (R13)
+	VST1 [V12.S4, V13.S4, V14.S4, V15.S4], (R14)
+	RET
+
+s16_not4:
+	CMP $1, R7
+	BNE s16_not1
+
+	// 1-row path
+	CBZ R8, s16_r1_zero
+	VLD1 (R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	B s16_r1_k4_check
+s16_r1_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+s16_r1_k4_check:
+	CBZ R15, s16_r1_k1_check
+s16_r1_k4:
+	VLD1.P 16(R0), [V20.S4]
+	STD16_R1_STEP(0)
+	STD16_R1_STEP(1)
+	STD16_R1_STEP(2)
+	STD16_R1_STEP(3)
+	SUBS $1, R15, R15
+	BNE s16_r1_k4
+s16_r1_k1_check:
+	CBZ R6, s16_r1_store
+s16_r1_k1:
+	VLD1 (R1), [V16.S4, V17.S4, V18.S4, V19.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	VDUP V24.S[0], V24.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V18.S4, V24.S4, V2.S4
+	VFMLA V19.S4, V24.S4, V3.S4
+	SUBS $1, R6, R6
+	BNE s16_r1_k1
+s16_r1_store:
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R2)
+	RET
+
+s16_not1:
+	ADD R3, R0, R9
+	ADD R5, R2, R12
+	CMP $2, R7
+	BNE s16_r3
+
+	// 2-row path
+	CBZ R8, s16_r2_zero
+	VLD1 (R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1 (R12), [V4.S4, V5.S4, V6.S4, V7.S4]
+	B s16_r2_k4_check
+s16_r2_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+s16_r2_k4_check:
+	CBZ R15, s16_r2_k1_check
+s16_r2_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	STD16_R2_STEP(0)
+	STD16_R2_STEP(1)
+	STD16_R2_STEP(2)
+	STD16_R2_STEP(3)
+	SUBS $1, R15, R15
+	BNE s16_r2_k4
+s16_r2_k1_check:
+	CBZ R6, s16_r2_store
+s16_r2_k1:
+	VLD1 (R1), [V16.S4, V17.S4, V18.S4, V19.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V18.S4, V24.S4, V2.S4
+	VFMLA V19.S4, V24.S4, V3.S4
+	VFMLA V16.S4, V25.S4, V4.S4
+	VFMLA V17.S4, V25.S4, V5.S4
+	VFMLA V18.S4, V25.S4, V6.S4
+	VFMLA V19.S4, V25.S4, V7.S4
+	SUBS $1, R6, R6
+	BNE s16_r2_k1
+s16_r2_store:
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R2)
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R12)
+	RET
+
+s16_r3:
+	// 3-row path
+	ADD R3, R9, R10
+	ADD R5, R12, R13
+	CBZ R8, s16_r3_zero
+	VLD1 (R2), [V0.S4, V1.S4, V2.S4, V3.S4]
+	VLD1 (R12), [V4.S4, V5.S4, V6.S4, V7.S4]
+	VLD1 (R13), [V8.S4, V9.S4, V10.S4, V11.S4]
+	B s16_r3_k4_check
+s16_r3_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+s16_r3_k4_check:
+	CBZ R15, s16_r3_k1_check
+s16_r3_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	STD16_R3_STEP(0)
+	STD16_R3_STEP(1)
+	STD16_R3_STEP(2)
+	STD16_R3_STEP(3)
+	SUBS $1, R15, R15
+	BNE s16_r3_k4
+s16_r3_k1_check:
+	CBZ R6, s16_r3_store
+s16_r3_k1:
+	VLD1 (R1), [V16.S4, V17.S4, V18.S4, V19.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V18.S4, V24.S4, V2.S4
+	VFMLA V19.S4, V24.S4, V3.S4
+	VFMLA V16.S4, V25.S4, V4.S4
+	VFMLA V17.S4, V25.S4, V5.S4
+	VFMLA V18.S4, V25.S4, V6.S4
+	VFMLA V19.S4, V25.S4, V7.S4
+	VFMLA V16.S4, V26.S4, V8.S4
+	VFMLA V17.S4, V26.S4, V9.S4
+	VFMLA V18.S4, V26.S4, V10.S4
+	VFMLA V19.S4, V26.S4, V11.S4
+	SUBS $1, R6, R6
+	BNE s16_r3_k1
+s16_r3_store:
+	VST1 [V0.S4, V1.S4, V2.S4, V3.S4], (R2)
+	VST1 [V4.S4, V5.S4, V6.S4, V7.S4], (R12)
+	VST1 [V8.S4, V9.S4, V10.S4, V11.S4], (R13)
+	RET
+
+// standardTile8ARM64 multiplies 1..4 rows by 8 columns over kc K steps.
+// Accumulators: row0=V0..V1, row1=V2..V3, row2=V4..V5, row3=V6..V7.
+// Right tile: V16..V17. Left 4-K: V20..V23. Broadcasts: V24..V27.
+
+#define STD8_R1_STEP(lane) \
+	VLD1 (R1), [V16.S4, V17.S4]; \
+	ADD R4, R1, R1; \
+	VDUP V20.S[lane], V24.S4; \
+	VFMLA V16.S4, V24.S4, V0.S4; \
+	VFMLA V17.S4, V24.S4, V1.S4
+
+#define STD8_R2_STEP(lane) \
+	STD8_R1_STEP(lane); \
+	VDUP V21.S[lane], V25.S4; \
+	VFMLA V16.S4, V25.S4, V2.S4; \
+	VFMLA V17.S4, V25.S4, V3.S4
+
+#define STD8_R3_STEP(lane) \
+	STD8_R2_STEP(lane); \
+	VDUP V22.S[lane], V26.S4; \
+	VFMLA V16.S4, V26.S4, V4.S4; \
+	VFMLA V17.S4, V26.S4, V5.S4
+
+#define STD8_R4_STEP(lane) \
+	STD8_R3_STEP(lane); \
+	VDUP V23.S[lane], V27.S4; \
+	VFMLA V16.S4, V27.S4, V6.S4; \
+	VFMLA V17.S4, V27.S4, V7.S4
+
+TEXT ·standardTile8ARM64(SB), NOSPLIT, $0-72
+	MOVD left+0(FP), R0
+	MOVD right+8(FP), R1
+	MOVD output+16(FP), R2
+	MOVD leftStride+24(FP), R3
+	MOVD rightStride+32(FP), R4
+	MOVD outputStride+40(FP), R5
+	MOVD kc+48(FP), R6
+	MOVD rows+56(FP), R7
+	MOVD accumulate+64(FP), R8
+
+	LSL $2, R3, R3
+	LSL $2, R4, R4
+	LSL $2, R5, R5
+	LSR $2, R6, R15
+	AND $3, R6, R6
+
+	CMP $4, R7
+	BNE s8_not4
+
+	ADD R3, R0, R9
+	ADD R3, R9, R10
+	ADD R3, R10, R11
+	ADD R5, R2, R12
+	ADD R5, R12, R13
+	ADD R5, R13, R14
+
+	CBZ R8, s8_r4_zero
+	VLD1 (R2), [V0.S4, V1.S4]
+	VLD1 (R12), [V2.S4, V3.S4]
+	VLD1 (R13), [V4.S4, V5.S4]
+	VLD1 (R14), [V6.S4, V7.S4]
+	B s8_r4_k4_check
+s8_r4_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+s8_r4_k4_check:
+	CBZ R15, s8_r4_k1_check
+s8_r4_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	VLD1.P 16(R11), [V23.S4]
+	STD8_R4_STEP(0)
+	STD8_R4_STEP(1)
+	STD8_R4_STEP(2)
+	STD8_R4_STEP(3)
+	SUBS $1, R15, R15
+	BNE s8_r4_k4
+s8_r4_k1_check:
+	CBZ R6, s8_r4_store
+s8_r4_k1:
+	VLD1 (R1), [V16.S4, V17.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	FMOVS.P 4(R11), F27
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VDUP V27.S[0], V27.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V16.S4, V25.S4, V2.S4
+	VFMLA V17.S4, V25.S4, V3.S4
+	VFMLA V16.S4, V26.S4, V4.S4
+	VFMLA V17.S4, V26.S4, V5.S4
+	VFMLA V16.S4, V27.S4, V6.S4
+	VFMLA V17.S4, V27.S4, V7.S4
+	SUBS $1, R6, R6
+	BNE s8_r4_k1
+s8_r4_store:
+	VST1 [V0.S4, V1.S4], (R2)
+	VST1 [V2.S4, V3.S4], (R12)
+	VST1 [V4.S4, V5.S4], (R13)
+	VST1 [V6.S4, V7.S4], (R14)
+	RET
+
+s8_not4:
+	CMP $1, R7
+	BNE s8_not1
+
+	CBZ R8, s8_r1_zero
+	VLD1 (R2), [V0.S4, V1.S4]
+	B s8_r1_k4_check
+s8_r1_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+s8_r1_k4_check:
+	CBZ R15, s8_r1_k1_check
+s8_r1_k4:
+	VLD1.P 16(R0), [V20.S4]
+	STD8_R1_STEP(0)
+	STD8_R1_STEP(1)
+	STD8_R1_STEP(2)
+	STD8_R1_STEP(3)
+	SUBS $1, R15, R15
+	BNE s8_r1_k4
+s8_r1_k1_check:
+	CBZ R6, s8_r1_store
+s8_r1_k1:
+	VLD1 (R1), [V16.S4, V17.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	VDUP V24.S[0], V24.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	SUBS $1, R6, R6
+	BNE s8_r1_k1
+s8_r1_store:
+	VST1 [V0.S4, V1.S4], (R2)
+	RET
+
+s8_not1:
+	ADD R3, R0, R9
+	ADD R5, R2, R12
+	CMP $2, R7
+	BNE s8_r3
+
+	CBZ R8, s8_r2_zero
+	VLD1 (R2), [V0.S4, V1.S4]
+	VLD1 (R12), [V2.S4, V3.S4]
+	B s8_r2_k4_check
+s8_r2_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+s8_r2_k4_check:
+	CBZ R15, s8_r2_k1_check
+s8_r2_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	STD8_R2_STEP(0)
+	STD8_R2_STEP(1)
+	STD8_R2_STEP(2)
+	STD8_R2_STEP(3)
+	SUBS $1, R15, R15
+	BNE s8_r2_k4
+s8_r2_k1_check:
+	CBZ R6, s8_r2_store
+s8_r2_k1:
+	VLD1 (R1), [V16.S4, V17.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V16.S4, V25.S4, V2.S4
+	VFMLA V17.S4, V25.S4, V3.S4
+	SUBS $1, R6, R6
+	BNE s8_r2_k1
+s8_r2_store:
+	VST1 [V0.S4, V1.S4], (R2)
+	VST1 [V2.S4, V3.S4], (R12)
+	RET
+
+s8_r3:
+	ADD R3, R9, R10
+	ADD R5, R12, R13
+	CBZ R8, s8_r3_zero
+	VLD1 (R2), [V0.S4, V1.S4]
+	VLD1 (R12), [V2.S4, V3.S4]
+	VLD1 (R13), [V4.S4, V5.S4]
+	B s8_r3_k4_check
+s8_r3_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+s8_r3_k4_check:
+	CBZ R15, s8_r3_k1_check
+s8_r3_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	STD8_R3_STEP(0)
+	STD8_R3_STEP(1)
+	STD8_R3_STEP(2)
+	STD8_R3_STEP(3)
+	SUBS $1, R15, R15
+	BNE s8_r3_k4
+s8_r3_k1_check:
+	CBZ R6, s8_r3_store
+s8_r3_k1:
+	VLD1 (R1), [V16.S4, V17.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V17.S4, V24.S4, V1.S4
+	VFMLA V16.S4, V25.S4, V2.S4
+	VFMLA V17.S4, V25.S4, V3.S4
+	VFMLA V16.S4, V26.S4, V4.S4
+	VFMLA V17.S4, V26.S4, V5.S4
+	SUBS $1, R6, R6
+	BNE s8_r3_k1
+s8_r3_store:
+	VST1 [V0.S4, V1.S4], (R2)
+	VST1 [V2.S4, V3.S4], (R12)
+	VST1 [V4.S4, V5.S4], (R13)
+	RET
+
+// standardTile4ARM64 multiplies 1..4 rows by 4 columns over kc K steps.
+// Accumulators: row0=V0, row1=V1, row2=V2, row3=V3.
+// Right tile: V16. Left 4-K: V20..V23. Broadcasts: V24..V27.
+
+#define STD4_R1_STEP(lane) \
+	VLD1 (R1), [V16.S4]; \
+	ADD R4, R1, R1; \
+	VDUP V20.S[lane], V24.S4; \
+	VFMLA V16.S4, V24.S4, V0.S4
+
+#define STD4_R2_STEP(lane) \
+	STD4_R1_STEP(lane); \
+	VDUP V21.S[lane], V25.S4; \
+	VFMLA V16.S4, V25.S4, V1.S4
+
+#define STD4_R3_STEP(lane) \
+	STD4_R2_STEP(lane); \
+	VDUP V22.S[lane], V26.S4; \
+	VFMLA V16.S4, V26.S4, V2.S4
+
+#define STD4_R4_STEP(lane) \
+	STD4_R3_STEP(lane); \
+	VDUP V23.S[lane], V27.S4; \
+	VFMLA V16.S4, V27.S4, V3.S4
+
+TEXT ·standardTile4ARM64(SB), NOSPLIT, $0-72
+	MOVD left+0(FP), R0
+	MOVD right+8(FP), R1
+	MOVD output+16(FP), R2
+	MOVD leftStride+24(FP), R3
+	MOVD rightStride+32(FP), R4
+	MOVD outputStride+40(FP), R5
+	MOVD kc+48(FP), R6
+	MOVD rows+56(FP), R7
+	MOVD accumulate+64(FP), R8
+
+	LSL $2, R3, R3
+	LSL $2, R4, R4
+	LSL $2, R5, R5
+	LSR $2, R6, R15
+	AND $3, R6, R6
+
+	CMP $4, R7
+	BNE s4_not4
+
+	ADD R3, R0, R9
+	ADD R3, R9, R10
+	ADD R3, R10, R11
+	ADD R5, R2, R12
+	ADD R5, R12, R13
+	ADD R5, R13, R14
+
+	CBZ R8, s4_r4_zero
+	VLD1 (R2), [V0.S4]
+	VLD1 (R12), [V1.S4]
+	VLD1 (R13), [V2.S4]
+	VLD1 (R14), [V3.S4]
+	B s4_r4_k4_check
+s4_r4_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+s4_r4_k4_check:
+	CBZ R15, s4_r4_k1_check
+s4_r4_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	VLD1.P 16(R11), [V23.S4]
+	STD4_R4_STEP(0)
+	STD4_R4_STEP(1)
+	STD4_R4_STEP(2)
+	STD4_R4_STEP(3)
+	SUBS $1, R15, R15
+	BNE s4_r4_k4
+s4_r4_k1_check:
+	CBZ R6, s4_r4_store
+s4_r4_k1:
+	VLD1 (R1), [V16.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	FMOVS.P 4(R11), F27
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VDUP V27.S[0], V27.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V16.S4, V25.S4, V1.S4
+	VFMLA V16.S4, V26.S4, V2.S4
+	VFMLA V16.S4, V27.S4, V3.S4
+	SUBS $1, R6, R6
+	BNE s4_r4_k1
+s4_r4_store:
+	VST1 [V0.S4], (R2)
+	VST1 [V1.S4], (R12)
+	VST1 [V2.S4], (R13)
+	VST1 [V3.S4], (R14)
+	RET
+
+s4_not4:
+	CMP $1, R7
+	BNE s4_not1
+
+	CBZ R8, s4_r1_zero
+	VLD1 (R2), [V0.S4]
+	B s4_r1_k4_check
+s4_r1_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+s4_r1_k4_check:
+	CBZ R15, s4_r1_k1_check
+s4_r1_k4:
+	VLD1.P 16(R0), [V20.S4]
+	STD4_R1_STEP(0)
+	STD4_R1_STEP(1)
+	STD4_R1_STEP(2)
+	STD4_R1_STEP(3)
+	SUBS $1, R15, R15
+	BNE s4_r1_k4
+s4_r1_k1_check:
+	CBZ R6, s4_r1_store
+s4_r1_k1:
+	VLD1 (R1), [V16.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	VDUP V24.S[0], V24.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	SUBS $1, R6, R6
+	BNE s4_r1_k1
+s4_r1_store:
+	VST1 [V0.S4], (R2)
+	RET
+
+s4_not1:
+	ADD R3, R0, R9
+	ADD R5, R2, R12
+	CMP $2, R7
+	BNE s4_r3
+
+	CBZ R8, s4_r2_zero
+	VLD1 (R2), [V0.S4]
+	VLD1 (R12), [V1.S4]
+	B s4_r2_k4_check
+s4_r2_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+s4_r2_k4_check:
+	CBZ R15, s4_r2_k1_check
+s4_r2_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	STD4_R2_STEP(0)
+	STD4_R2_STEP(1)
+	STD4_R2_STEP(2)
+	STD4_R2_STEP(3)
+	SUBS $1, R15, R15
+	BNE s4_r2_k4
+s4_r2_k1_check:
+	CBZ R6, s4_r2_store
+s4_r2_k1:
+	VLD1 (R1), [V16.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V16.S4, V25.S4, V1.S4
+	SUBS $1, R6, R6
+	BNE s4_r2_k1
+s4_r2_store:
+	VST1 [V0.S4], (R2)
+	VST1 [V1.S4], (R12)
+	RET
+
+s4_r3:
+	ADD R3, R9, R10
+	ADD R5, R12, R13
+	CBZ R8, s4_r3_zero
+	VLD1 (R2), [V0.S4]
+	VLD1 (R12), [V1.S4]
+	VLD1 (R13), [V2.S4]
+	B s4_r3_k4_check
+s4_r3_zero:
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+s4_r3_k4_check:
+	CBZ R15, s4_r3_k1_check
+s4_r3_k4:
+	VLD1.P 16(R0), [V20.S4]
+	VLD1.P 16(R9), [V21.S4]
+	VLD1.P 16(R10), [V22.S4]
+	STD4_R3_STEP(0)
+	STD4_R3_STEP(1)
+	STD4_R3_STEP(2)
+	STD4_R3_STEP(3)
+	SUBS $1, R15, R15
+	BNE s4_r3_k4
+s4_r3_k1_check:
+	CBZ R6, s4_r3_store
+s4_r3_k1:
+	VLD1 (R1), [V16.S4]
+	ADD R4, R1, R1
+	FMOVS.P 4(R0), F24
+	FMOVS.P 4(R9), F25
+	FMOVS.P 4(R10), F26
+	VDUP V24.S[0], V24.S4
+	VDUP V25.S[0], V25.S4
+	VDUP V26.S[0], V26.S4
+	VFMLA V16.S4, V24.S4, V0.S4
+	VFMLA V16.S4, V25.S4, V1.S4
+	VFMLA V16.S4, V26.S4, V2.S4
+	SUBS $1, R6, R6
+	BNE s4_r3_k1
+s4_r3_store:
+	VST1 [V0.S4], (R2)
+	VST1 [V1.S4], (R12)
+	VST1 [V2.S4], (R13)
+	RET
