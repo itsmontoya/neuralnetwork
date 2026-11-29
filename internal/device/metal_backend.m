@@ -422,6 +422,9 @@ typedef enum {
 	NNMetalTensorConv2DImplicitGEMMF32,
 	NNMetalTensorConv2DImplicitGEMMF16,
 	NNMetalTensorConv2DImplicitGEMMBF16,
+	NNMetalTensorConv2D1x1F32,
+	NNMetalTensorConv2D1x1F16,
+	NNMetalTensorConv2D1x1BF16,
 	NNMetalTensorConv2DCount,
 } NNMetalTensorConv2DPipeline;
 static pthread_once_t nnMetalTensorConv2DOnce = PTHREAD_ONCE_INIT;
@@ -915,6 +918,9 @@ static void nn_metal_initialize_tensor_conv2d(void) {
 			[NNMetalTensorConv2DImplicitGEMMF32] = @"nn_conv2d_implicit_gemm_f32",
 			[NNMetalTensorConv2DImplicitGEMMF16] = @"nn_conv2d_implicit_gemm_f16",
 			[NNMetalTensorConv2DImplicitGEMMBF16] = @"nn_conv2d_implicit_gemm_bf16",
+			[NNMetalTensorConv2D1x1F32] = @"nn_conv2d_1x1_f32",
+			[NNMetalTensorConv2D1x1F16] = @"nn_conv2d_1x1_f16",
+			[NNMetalTensorConv2D1x1BF16] = @"nn_conv2d_1x1_bf16",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorConv2DCount; i++) {
 			nnMetalTensorConv2DPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -2379,16 +2385,29 @@ int nn_metal_scope_encode_tensor_conv2d(
 	uint64_t gemmM = (uint64_t)params.batch * outSpatial;
 	uint64_t gemmN = outChannelsPerGroup;
 	uint64_t gemmK = inChannelsPerGroup * kernelSpatial;
-	int useImplicitGEMM = (gemmN >= 8u && gemmM >= 8u && gemmK >= 8u);
-	NSUInteger pipelineIndex = (useImplicitGEMM ? NNMetalTensorConv2DImplicitGEMMF32 : NNMetalTensorConv2DDirectF32) + weightDType;
-	id<MTLComputePipelineState> pipeline = nnMetalTensorConv2DPipelines[pipelineIndex];
+	int use1x1FastPath = (
+		params.kernelH == 1u && params.kernelW == 1u &&
+		params.strideH == 1u && params.strideW == 1u &&
+		params.padTop == 0u && params.padLeft == 0u &&
+		params.outH == params.inH && params.outW == params.inW &&
+		params.groups == 1u &&
+		params.outChannels >= 8u && params.inChannels >= 8u && inSpatial >= 8u
+	);
+	int useImplicitGEMM = (!use1x1FastPath && gemmN >= 8u && gemmM >= 8u && gemmK >= 8u);
+	NSUInteger pipelineBase = NNMetalTensorConv2DDirectF32;
+	if (use1x1FastPath) {
+		pipelineBase = NNMetalTensorConv2D1x1F32;
+	} else if (useImplicitGEMM) {
+		pipelineBase = NNMetalTensorConv2DImplicitGEMMF32;
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalTensorConv2DPipelines[pipelineBase + weightDType];
 	if (pipeline == nil) {
 		nn_metal_set_error(nnMetalTensorConv2DError);
 		return NNMetalStatusError;
 	}
 
 	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
-	if (useImplicitGEMM) {
+	if (use1x1FastPath || useImplicitGEMM) {
 		if (128u > limits.width || 128u > [pipeline maxTotalThreadsPerThreadgroup]) {
 			nn_metal_set_error("metal: encode tensor Conv2D: threadgroup size exceeds Metal limits");
 			return NNMetalStatusError;
@@ -2407,7 +2426,13 @@ int nn_metal_scope_encode_tensor_conv2d(
 		[encoder setBuffer:resultRecord->value offset:0 atIndex:3];
 		[encoder setBytes:&params length:sizeof(params) atIndex:4];
 
-		if (useImplicitGEMM) {
+		if (use1x1FastPath) {
+			NSUInteger gridX = ((NSUInteger)inSpatial + 63u) / 64u;
+			NSUInteger gridY = ((NSUInteger)params.outChannels + 31u) / 32u;
+			NSUInteger gridZ = (NSUInteger)params.batch;
+			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useImplicitGEMM) {
 			NSUInteger gridX = ((NSUInteger)gemmN + 63u) / 64u;
 			NSUInteger gridY = ((NSUInteger)gemmM + 31u) / 32u;
 			NSUInteger gridZ = (NSUInteger)params.groups;
