@@ -18,6 +18,8 @@ type fakeBackend struct {
 	downloads           atomic.Int32
 	matmuls             atomic.Int32
 	elementwise         atomic.Int32
+	clips               atomic.Int32
+	leakyReLUs          atomic.Int32
 	scales              atomic.Int32
 	broadcasts          atomic.Int32
 	softmaxes           atomic.Int32
@@ -214,6 +216,16 @@ func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ b
 
 func (c *fakeCommandBuffer) encodeElementwise(_, _, _ allocation, _ device.ElementwiseOperation) (err error) {
 	c.backend.elementwise.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeClip(_, _ allocation, _, _ float32) (err error) {
+	c.backend.clips.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32) (err error) {
+	c.backend.leakyReLUs.Add(1)
 	return c.encodeErr
 }
 
