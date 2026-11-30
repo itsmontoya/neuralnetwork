@@ -674,6 +674,14 @@ func (b *testBackend) encodeElementwise(_, _, _, _ any, _ uint32, _ ElementwiseO
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorClip(_, _, _ any, _, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorLeakyReLU(_, _, _ any, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorScale(_, _, _ any, _ float32, _ uint32) (err error) {
 	return b.encodeErr
 }

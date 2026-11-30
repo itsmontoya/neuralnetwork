@@ -223,6 +223,61 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	return err
 }
 
+// EncodeTensorClip clamps each FP32 element of input to [minVal, maxVal] into
+// a disjoint destination buffer of matching length while propagating NaN inputs.
+func (s *Scope) EncodeTensorClip(input, result *Buffer, minVal, maxVal float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if math.IsNaN(float64(minVal)) || math.IsNaN(float64(maxVal)) || minVal > maxVal {
+		return errors.New("device: invalid clip bounds")
+	}
+	if err = s.validateUnaryTensorBuffers(input, result, "clip", "clip input", "clip destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorClip(s.handle, input.handle, result.handle, minVal, maxVal, uint32(result.count)); err != nil {
+		err = fmt.Errorf("device: encode tensor clip: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorLeakyReLU applies the FP32 leaky rectified linear activation
+// (x > 0 ? x : x * alpha) into a disjoint destination buffer of matching length.
+func (s *Scope) EncodeTensorLeakyReLU(input, result *Buffer, alpha float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if math.IsNaN(float64(alpha)) || math.IsInf(float64(alpha), 0) {
+		return errors.New("device: leaky relu alpha must be finite")
+	}
+	if err = s.validateUnaryTensorBuffers(input, result, "leaky relu", "leaky relu input", "leaky relu destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorLeakyReLU(s.handle, input.handle, result.handle, alpha, uint32(result.count)); err != nil {
+		err = fmt.Errorf("device: encode tensor leaky relu: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+func (s *Scope) validateUnaryTensorBuffers(input, result *Buffer, name, inputLabel, resultLabel string) (err error) {
+	if err = s.validateBuffer(input, inputLabel); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, resultLabel); err != nil {
+		return err
+	}
+	if input == result || input.count != result.count || result.count == 0 || result.count > math.MaxUint32 {
+		return fmt.Errorf("device: invalid %s destination, buffer length or index range", name)
+	}
+	return nil
+}
+
 // EncodeTensorScale multiplies each FP32 element of input by scale into a
 // disjoint destination buffer of matching length.
 func (s *Scope) EncodeTensorScale(input, result *Buffer, scale float32) (err error) {
