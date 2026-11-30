@@ -410,6 +410,72 @@ func (m *metalBackend) encodeElementwise(scope, left, right, result any, count u
 	return nil
 }
 
+func (m *metalBackend) encodeElementwiseFloat16(scope, left, right, result any, count uint32, operation ElementwiseOperation) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		leftHandle   C.NNMetalBuffer
+		rightHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if leftHandle, err = m.bufferHandle(left); err != nil {
+		return err
+	}
+	if right != nil {
+		if rightHandle, err = m.bufferHandle(right); err != nil {
+			return err
+		}
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_elementwise_f16(scopeHandle, leftHandle, rightHandle, resultHandle,
+		C.uint32_t(count), C.uint32_t(operation))
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor elementwise float16 operation")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorCast(scope, input, result any, count, srcDType, dstDType uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_cast(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.uint32_t(count),
+		C.uint32_t(srcDType),
+		C.uint32_t(dstDType),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor cast")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorClip(scope, input, result any, minVal, maxVal float32, count uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -443,6 +509,39 @@ func (m *metalBackend) encodeTensorClip(scope, input, result any, minVal, maxVal
 	return nil
 }
 
+func (m *metalBackend) encodeTensorClipFloat16(scope, input, result any, minVal, maxVal float32, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_clip_f16(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.float(minVal),
+		C.float(maxVal),
+		C.uint32_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor clip float16")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorLeakyReLU(scope, input, result any, alpha float32, count uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -471,6 +570,38 @@ func (m *metalBackend) encodeTensorLeakyReLU(scope, input, result any, alpha flo
 	)
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor leaky relu")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorLeakyReLUFloat16(scope, input, result any, alpha float32, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_leaky_relu_f16(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.float(alpha),
+		C.uint32_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor leaky relu float16")
 	}
 	return nil
 }
@@ -682,6 +813,60 @@ func (m *metalBackend) encodeTensorBatchNorm(scope, input, scale, bias, mean, va
 	return nil
 }
 
+func (m *metalBackend) encodeTensorBatchNormFloat16(scope, input, scale, bias, mean, variance, result any, batch, channels, spatial uint32, epsilon float32) (err error) {
+	var (
+		scopeHandle    C.NNMetalScope
+		inputHandle    C.NNMetalBuffer
+		scaleHandle    C.NNMetalBuffer
+		biasHandle     C.NNMetalBuffer
+		meanHandle     C.NNMetalBuffer
+		varianceHandle C.NNMetalBuffer
+		resultHandle   C.NNMetalBuffer
+		status         C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if scaleHandle, err = m.bufferHandle(scale); err != nil {
+		return err
+	}
+	if biasHandle, err = m.bufferHandle(bias); err != nil {
+		return err
+	}
+	if meanHandle, err = m.bufferHandle(mean); err != nil {
+		return err
+	}
+	if varianceHandle, err = m.bufferHandle(variance); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_batchnorm_f16(
+		scopeHandle,
+		inputHandle,
+		scaleHandle,
+		biasHandle,
+		meanHandle,
+		varianceHandle,
+		resultHandle,
+		C.uint32_t(batch),
+		C.uint32_t(channels),
+		C.uint32_t(spatial),
+		C.float(epsilon),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor BatchNorm float16")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorPool2D(scope, input, result any, spec Pool2DSpec) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope
@@ -722,13 +907,23 @@ func (m *metalBackend) encodeTensorPool2D(scope, input, result any, spec Pool2DS
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status = C.nn_metal_scope_encode_tensor_pool2d(
-		scopeHandle,
-		inputHandle,
-		resultHandle,
-		params,
-		average,
-	)
+	if spec.Float16 {
+		status = C.nn_metal_scope_encode_tensor_pool2d_f16(
+			scopeHandle,
+			inputHandle,
+			resultHandle,
+			params,
+			average,
+		)
+	} else {
+		status = C.nn_metal_scope_encode_tensor_pool2d(
+			scopeHandle,
+			inputHandle,
+			resultHandle,
+			params,
+			average,
+		)
+	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor Pool2D")
 	}

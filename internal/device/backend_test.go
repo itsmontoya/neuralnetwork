@@ -674,11 +674,27 @@ func (b *testBackend) encodeElementwise(_, _, _, _ any, _ uint32, _ ElementwiseO
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeElementwiseFloat16(_, _, _, _ any, _ uint32, _ ElementwiseOperation) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorCast(_, _, _ any, _, _, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorClip(_, _, _ any, _, _ float32, _ uint32) (err error) {
 	return b.encodeErr
 }
 
+func (b *testBackend) encodeTensorClipFloat16(_, _, _ any, _, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
 func (b *testBackend) encodeTensorLeakyReLU(_, _, _ any, _ float32, _ uint32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorLeakyReLUFloat16(_, _, _ any, _ float32, _ uint32) (err error) {
 	return b.encodeErr
 }
 
@@ -699,6 +715,10 @@ func (b *testBackend) encodeTensorLayerNorm(_, _, _, _, _ any, _, _ uint32, _ fl
 }
 
 func (b *testBackend) encodeTensorBatchNorm(_, _, _, _, _, _, _ any, _, _, _ uint32, _ float32) (err error) {
+	return b.encodeErr
+}
+
+func (b *testBackend) encodeTensorBatchNormFloat16(_, _, _, _, _, _, _ any, _, _, _ uint32, _ float32) (err error) {
 	return b.encodeErr
 }
 

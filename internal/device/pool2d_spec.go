@@ -19,4 +19,5 @@ type Pool2DSpec struct {
 	DilationW       uint32
 	CountIncludePad bool
 	Average         bool
+	Float16         bool
 }

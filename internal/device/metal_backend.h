@@ -83,6 +83,22 @@ int nn_metal_scope_encode_tensor_elementwise(
 	uint32_t count,
 	uint32_t operation
 );
+int nn_metal_scope_encode_tensor_elementwise_f16(
+	NNMetalScope scope,
+	NNMetalBuffer left,
+	NNMetalBuffer right,
+	NNMetalBuffer result,
+	uint32_t count,
+	uint32_t operation
+);
+int nn_metal_scope_encode_tensor_cast(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	uint32_t count,
+	uint32_t srcDType,
+	uint32_t dstDType
+);
 int nn_metal_scope_encode_tensor_clip(
 	NNMetalScope scope,
 	NNMetalBuffer input,
@@ -91,7 +107,22 @@ int nn_metal_scope_encode_tensor_clip(
 	float maxVal,
 	uint32_t count
 );
+int nn_metal_scope_encode_tensor_clip_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float minVal,
+	float maxVal,
+	uint32_t count
+);
 int nn_metal_scope_encode_tensor_leaky_relu(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float alpha,
+	uint32_t count
+);
+int nn_metal_scope_encode_tensor_leaky_relu_f16(
 	NNMetalScope scope,
 	NNMetalBuffer input,
 	NNMetalBuffer result,
@@ -131,6 +162,19 @@ int nn_metal_scope_encode_tensor_batchnorm(
 	uint32_t spatial,
 	float epsilon
 );
+int nn_metal_scope_encode_tensor_batchnorm_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer scale,
+	NNMetalBuffer bias,
+	NNMetalBuffer mean,
+	NNMetalBuffer variance,
+	NNMetalBuffer result,
+	uint32_t batch,
+	uint32_t channels,
+	uint32_t spatial,
+	float epsilon
+);
 typedef struct {
 	uint32_t channelsTotal;
 	uint32_t inH;
@@ -148,6 +192,13 @@ typedef struct {
 	uint32_t countIncludePad;
 } NNMetalPool2DParams;
 int nn_metal_scope_encode_tensor_pool2d(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	NNMetalPool2DParams params,
+	uint32_t average
+);
+int nn_metal_scope_encode_tensor_pool2d_f16(
 	NNMetalScope scope,
 	NNMetalBuffer input,
 	NNMetalBuffer result,
