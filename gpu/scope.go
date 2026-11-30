@@ -119,6 +119,57 @@ func (s *Scope) Copy(source, destination *Tensor) (err error) {
 	return nil
 }
 
+// Cast records an elementwise conversion between any non-quantized floating-point
+// dtypes (Float32, Float16, BFloat16) for tensors of identical shape on this
+// device with at most 2³²−1 elements. Matching dtypes fast-path to a device
+// blit copy. Cross-dtype conversions follow IEEE-754 round-to-nearest-even
+// semantics matching Float32ToFloat16 and Float32ToBFloat16. Destination must
+// not alias input (including through Tensor.View).
+func (s *Scope) Cast(input, destination *Tensor) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return state.reject("cast", fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+		srcDType   = srcStorage.dtype
+		dstDType   = dstStorage.dtype
+	)
+	if !srcDType.Valid() || srcDType.IsQuantized() {
+		return state.reject("cast", fmt.Errorf("%w: cast requires non-quantized input tensor, got %s", ErrInvalid, srcDType))
+	}
+	if !dstDType.Valid() || dstDType.IsQuantized() {
+		return state.reject("cast", fmt.Errorf("%w: cast requires non-quantized destination tensor, got %s", ErrInvalid, dstDType))
+	}
+	if !slices.Equal(input.state.shape, destination.state.shape) {
+		return state.reject("cast", fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
+	}
+	if dstStorage.count > math.MaxUint32 {
+		return state.reject("cast", fmt.Errorf("%w: tensor element count exceeds the Metal cast index range", ErrInvalid))
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return state.reject("cast", err)
+	}
+	if srcDType == dstDType {
+		if err = state.commands.encodeCopy(srcStorage.buffer, dstStorage.buffer); err != nil {
+			state.status = scopePoisoned
+			return fmt.Errorf("gpu: encode cast copy: %w", err)
+		}
+		return nil
+	}
+	if err = state.commands.encodeCast(srcStorage.buffer, dstStorage.buffer, uint32(dstStorage.count), srcDType, dstDType); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode cast: %w", err)
+	}
+	return nil
+}
+
 // GatherRows records a full copy from source[R,C] into destination[len(rows),C].
 // Supported DType combinations are matching dtypes (Float32→Float32,
 // Float16→Float16, BFloat16→BFloat16, Q8_0→Q8_0, Q4_0→Q4_0, Q4_1→Q4_1) and
@@ -177,10 +228,12 @@ func (s *Scope) GatherRows(source *Tensor, rows []int64, destination *Tensor) (e
 	return nil
 }
 
-// Add records an elementwise FP32 sum. Operands must have identical shapes,
-// contain at most 2³²−1 elements each, and belong to the scope's device. Inputs
-// may share an allocation and must be initialized or written earlier in this
-// scope. Destination must be distinct from the inputs and is fully overwritten.
+// Add records an elementwise sum for matching Float32 or Float16 tensors.
+// Operands must have identical shapes and matching DType, contain at most
+// 2³²−1 elements each, and belong to the scope's device. Inputs may share an
+// allocation and must be initialized or written earlier in this scope.
+// Destination must be distinct from the inputs and is fully overwritten.
+// Float16 inputs are summed in FP32 and converted to Float16 on store.
 // Addition follows FP32 arithmetic, including NaN for opposing infinities.
 // NaN payloads, signed zero and subnormal preservation are unspecified.
 func (s *Scope) Add(left, right, destination *Tensor) (err error) {
@@ -316,7 +369,7 @@ func (s *Scope) broadcast(
 		return state.reject(name, err)
 	}
 	if contiguous {
-		if err = state.commands.encodeElementwise(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, contiguousOp); err != nil {
+		if err = state.commands.encodeElementwise(leftStorage.buffer, rightStorage.buffer, dstStorage.buffer, contiguousOp, Float32); err != nil {
 			state.status = scopePoisoned
 			return fmt.Errorf("gpu: encode %s: %w", name, err)
 		}
@@ -450,8 +503,9 @@ func (s *Scope) SwiGLU(gate, up, destination *Tensor) (err error) {
 	return s.elementwise("swiglu", device.ElementwiseSwiGLU, destination, gate, up)
 }
 
-// ReLU records max(input, 0) in FP32 while propagating NaN. It uses the shape
-// and ownership rules of SiLU.
+// ReLU records max(input, 0) while propagating NaN for matching Float32 or
+// Float16 tensors (evaluated in FP32 and converted to Float16 on store). It
+// uses the shape and ownership rules of SiLU.
 func (s *Scope) ReLU(input, destination *Tensor) (err error) {
 	return s.elementwise("relu", device.ElementwiseReLU, destination, input)
 }
@@ -485,10 +539,11 @@ func (s *Scope) GELUTanh(input, destination *Tensor) (err error) {
 	return s.elementwise("gelu tanh", device.ElementwiseGELUTanh, destination, input)
 }
 
-// Clip records elementwise FP32 clamping min(max(input, minVal), maxVal)
-// into destination while propagating NaN inputs. It uses the shape, Float32,
-// and ownership rules of Scale. minVal may be -Inf and maxVal may be +Inf, but
-// neither bound may be NaN and minVal must not exceed maxVal.
+// Clip records elementwise clamping min(max(input, minVal), maxVal) into
+// destination while propagating NaN inputs for matching Float32 or Float16
+// tensors (evaluated in FP32 and converted to Float16 on store). It uses the
+// shape and ownership rules of Scale. minVal may be -Inf and maxVal may be
+// +Inf, but neither bound may be NaN and minVal must not exceed maxVal.
 func (s *Scope) Clip(input, destination *Tensor, minVal, maxVal float32) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -499,21 +554,26 @@ func (s *Scope) Clip(input, destination *Tensor, minVal, maxVal float32) (err er
 	if math.IsNaN(float64(minVal)) || math.IsNaN(float64(maxVal)) || minVal > maxVal {
 		return state.reject("clip", fmt.Errorf("%w: invalid clip bounds [%g, %g]", ErrInvalid, minVal, maxVal))
 	}
-	var srcBuffer, dstBuffer allocation
-	if srcBuffer, dstBuffer, err = s.acquireUnaryFloat32(state, "clip", input, destination); err != nil {
+	var (
+		srcBuffer allocation
+		dstBuffer allocation
+		dtype     DType
+	)
+	if srcBuffer, dstBuffer, dtype, err = s.acquireUnaryFloat32OrFloat16(state, "clip", input, destination); err != nil {
 		return err
 	}
-	if err = state.commands.encodeClip(srcBuffer, dstBuffer, minVal, maxVal); err != nil {
+	if err = state.commands.encodeClip(srcBuffer, dstBuffer, minVal, maxVal, dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode clip: %w", err)
 	}
 	return nil
 }
 
-// LeakyReLU records elementwise FP32 leaky rectified linear activation
-// (x > 0 ? x : x * alpha) into destination while propagating NaN inputs. It
-// uses the shape, Float32, and ownership rules of Scale. alpha must be finite
-// (including zero or negative values).
+// LeakyReLU records elementwise leaky rectified linear activation
+// (x > 0 ? x : x * alpha) into destination while propagating NaN inputs for
+// matching Float32 or Float16 tensors (evaluated in FP32 and converted to
+// Float16 on store). It uses the shape and ownership rules of Scale. alpha
+// must be finite (including zero or negative values).
 func (s *Scope) LeakyReLU(input, destination *Tensor, alpha float32) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -524,41 +584,45 @@ func (s *Scope) LeakyReLU(input, destination *Tensor, alpha float32) (err error)
 	if math.IsNaN(float64(alpha)) || math.IsInf(float64(alpha), 0) {
 		return state.reject("leaky relu", fmt.Errorf("%w: leaky relu alpha must be finite, got %g", ErrInvalid, alpha))
 	}
-	var srcBuffer, dstBuffer allocation
-	if srcBuffer, dstBuffer, err = s.acquireUnaryFloat32(state, "leaky relu", input, destination); err != nil {
+	var (
+		srcBuffer allocation
+		dstBuffer allocation
+		dtype     DType
+	)
+	if srcBuffer, dstBuffer, dtype, err = s.acquireUnaryFloat32OrFloat16(state, "leaky relu", input, destination); err != nil {
 		return err
 	}
-	if err = state.commands.encodeLeakyReLU(srcBuffer, dstBuffer, alpha); err != nil {
+	if err = state.commands.encodeLeakyReLU(srcBuffer, dstBuffer, alpha, dtype); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode leaky relu: %w", err)
 	}
 	return nil
 }
 
-func (s *Scope) acquireUnaryFloat32(state *scopeState, name string, input, destination *Tensor) (srcBuffer, dstBuffer allocation, err error) {
+func (s *Scope) acquireUnaryFloat32OrFloat16(state *scopeState, name string, input, destination *Tensor) (srcBuffer, dstBuffer allocation, dtype DType, err error) {
 	if input == nil || input.state == nil || destination == nil || destination.state == nil {
-		return nil, nil, state.reject(name, fmt.Errorf("%w: missing input or destination", ErrInvalid))
+		return nil, nil, 0, state.reject(name, fmt.Errorf("%w: missing input or destination", ErrInvalid))
 	}
 	var (
 		srcStorage = input.state.storage
 		dstStorage = destination.state.storage
 	)
-	if srcStorage.dtype != Float32 {
-		return nil, nil, state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return nil, nil, 0, state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
 	}
-	if dstStorage.dtype != Float32 {
-		return nil, nil, state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstStorage.dtype))
+	if dstStorage.dtype != srcStorage.dtype {
+		return nil, nil, 0, state.reject(name, fmt.Errorf("%w: %s requires matching tensor dtypes, got %s and %s", ErrInvalid, name, srcStorage.dtype, dstStorage.dtype))
 	}
 	if !slices.Equal(input.state.shape, destination.state.shape) {
-		return nil, nil, state.reject(name, fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
+		return nil, nil, 0, state.reject(name, fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
 	}
 	if dstStorage.count > math.MaxUint32 {
-		return nil, nil, state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal %s index range", ErrInvalid, name))
+		return nil, nil, 0, state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal %s index range", ErrInvalid, name))
 	}
 	if err = state.acquire(destination, input); err != nil {
-		return nil, nil, state.reject(name, err)
+		return nil, nil, 0, state.reject(name, err)
 	}
-	return srcStorage.buffer, dstStorage.buffer, nil
+	return srcStorage.buffer, dstStorage.buffer, srcStorage.dtype, nil
 }
 
 // Softmax records a numerically stable FP32 softmax along the last axis
@@ -645,9 +709,16 @@ func (s *Scope) elementwise(name string, operation device.ElementwiseOperation, 
 	if destination == nil || destination.state == nil {
 		return state.reject(name, fmt.Errorf("%w: missing destination", ErrInvalid))
 	}
-	var dstStorage = destination.state.storage
-	if dstStorage.dtype != Float32 {
-		return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstStorage.dtype))
+	var (
+		dstStorage   = destination.state.storage
+		dstDType     = dstStorage.dtype
+		allowFloat16 = operation == device.ElementwiseAdd || operation == device.ElementwiseReLU
+	)
+	if dstDType != Float32 && (!allowFloat16 || dstDType != Float16) {
+		if allowFloat16 {
+			return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, dstDType))
+		}
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstDType))
 	}
 	if dstStorage.count > math.MaxUint32 {
 		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal elementwise index range", ErrInvalid))
@@ -656,8 +727,8 @@ func (s *Scope) elementwise(name string, operation device.ElementwiseOperation, 
 		if input == nil || input.state == nil {
 			return state.reject(name, fmt.Errorf("%w: missing input", ErrInvalid))
 		}
-		if input.state.storage.dtype != Float32 {
-			return state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, input.state.storage.dtype))
+		if input.state.storage.dtype != dstDType {
+			return state.reject(name, fmt.Errorf("%w: %s requires matching %s tensors, got %s", ErrInvalid, name, dstDType, input.state.storage.dtype))
 		}
 		if !slices.Equal(input.state.shape, destination.state.shape) {
 			return state.reject(name, fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
@@ -671,7 +742,7 @@ func (s *Scope) elementwise(name string, operation device.ElementwiseOperation, 
 	if len(inputs) == 2 {
 		second = inputs[1].state.storage.buffer
 	}
-	if err = state.commands.encodeElementwise(inputs[0].state.storage.buffer, second, dstStorage.buffer, operation); err != nil {
+	if err = state.commands.encodeElementwise(inputs[0].state.storage.buffer, second, dstStorage.buffer, operation, dstDType); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode %s: %w", name, err)
 	}
@@ -1356,14 +1427,15 @@ func (s *Scope) LayerNorm(input, weight, bias, destination *Tensor, epsilon floa
 	return nil
 }
 
-// BatchNorm records stored-statistics FP32 inference batch normalization over
+// BatchNorm records stored-statistics inference batch normalization over
 // [N, C, ...]: scale[c] * (x - mean[c]) / sqrt(variance[c] + epsilon) + bias[c],
 // matching tensor.BatchNormalizationInto and ONNX opset-15 BatchNormalization.
-// Input and destination must be Float32 with matching rank >= 2 shapes and at
-// most 2³²−1 elements. Scale, bias, mean, and variance must be rank-one [C]
-// Float32 tensors. Epsilon must be finite and nonnegative (0 is permitted).
-// Destination is fully written and must not alias any input (including via
-// Tensor.View).
+// Input and destination must share the same DType (Float32 or Float16) with
+// matching rank >= 2 shapes and at most 2³²−1 elements. Scale, bias, mean, and
+// variance must be rank-one [C] Float32 tensors. Normalization is evaluated in
+// FP32 and converted to Float16 on store when input/destination are Float16.
+// Epsilon must be finite and nonnegative (0 is permitted). Destination is fully
+// written and must not alias any input (including via Tensor.View).
 func (s *Scope) BatchNorm(input, scale, bias, mean, variance, destination *Tensor, epsilon float32) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -1379,6 +1451,7 @@ func (s *Scope) BatchNorm(input, scale, bias, mean, variance, destination *Tenso
 	var (
 		batch    = uint32(input.state.shape[0])
 		channels = input.state.shape[1]
+		ioDType  = input.state.storage.dtype
 	)
 	if !(epsilon >= 0 && epsilon <= math.MaxFloat32) {
 		return state.reject("BatchNorm", fmt.Errorf("%w: epsilon must be finite and nonnegative, got %g", ErrInvalid, epsilon))
@@ -1386,7 +1459,13 @@ func (s *Scope) BatchNorm(input, scale, bias, mean, variance, destination *Tenso
 	if !hasShape(scale, channels) || !hasShape(bias, channels) || !hasShape(mean, channels) || !hasShape(variance, channels) {
 		return state.reject("BatchNorm", fmt.Errorf("%w: scale, bias, mean and variance must have shape [%d]", ErrInvalid, channels))
 	}
-	if err = requireFloat32("BatchNorm", input, scale, bias, mean, variance, destination); err != nil {
+	if ioDType != Float32 && ioDType != Float16 {
+		return state.reject("BatchNorm", fmt.Errorf("%w: BatchNorm input requires float32 or float16, got %s", ErrInvalid, ioDType))
+	}
+	if destination.state.storage.dtype != ioDType {
+		return state.reject("BatchNorm", fmt.Errorf("%w: BatchNorm destination dtype %s must match input dtype %s", ErrInvalid, destination.state.storage.dtype, ioDType))
+	}
+	if err = requireFloat32("BatchNorm", scale, bias, mean, variance); err != nil {
 		return state.reject("BatchNorm", err)
 	}
 	if err = state.acquire(destination, input, scale, bias, mean, variance); err != nil {
@@ -1404,6 +1483,7 @@ func (s *Scope) BatchNorm(input, scale, bias, mean, variance, destination *Tenso
 		uint32(channels),
 		spatial,
 		epsilon,
+		ioDType,
 	); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode BatchNorm: %w", err)
@@ -1411,21 +1491,24 @@ func (s *Scope) BatchNorm(input, scale, bias, mean, variance, destination *Tenso
 	return nil
 }
 
-// MaxPool2D records FP32 NCHW 2D spatial max pooling from input into a disjoint
-// destination matching Pool2DShape(input.Shape(), config). Out-of-bounds padded
-// positions are excluded; windows with no valid in-bounds samples yield -Inf,
-// and NaN values propagate within their windows. config.CountIncludePad is
-// ignored, matching tensor.MaxPool2DInto and ONNX MaxPool.
+// MaxPool2D records NCHW 2D spatial max pooling from Float32 or Float16 input
+// into a disjoint matching-dtype destination matching
+// Pool2DShape(input.Shape(), config). Out-of-bounds padded positions are
+// excluded; windows with no valid in-bounds samples yield -Inf, and NaN values
+// propagate within their windows. config.CountIncludePad is ignored, matching
+// tensor.MaxPool2DInto and ONNX MaxPool.
 func (s *Scope) MaxPool2D(input, destination *Tensor, config Pool2DConfig) (err error) {
 	return s.pool2D("MaxPool2D", input, destination, config, false)
 }
 
-// AvgPool2D records FP32 NCHW 2D spatial average pooling from input into a
-// disjoint destination matching Pool2DShape(input.Shape(), config). Sums
-// accumulate in FP32. When config.CountIncludePad is false, each output divides
-// by the count of valid in-bounds samples (yielding NaN if zero); when true,
-// each output divides by Kernel[0]*Kernel[1] (including padded positions),
-// matching tensor.AveragePool2DInto and ONNX AveragePool.
+// AvgPool2D records NCHW 2D spatial average pooling from Float32 or Float16
+// input into a disjoint matching-dtype destination matching
+// Pool2DShape(input.Shape(), config). Sums accumulate in FP32 and convert to
+// Float16 on store when operands are Float16. When config.CountIncludePad is
+// false, each output divides by the count of valid in-bounds samples (yielding
+// NaN if zero); when true, each output divides by Kernel[0]*Kernel[1]
+// (including padded positions), matching tensor.AveragePool2DInto and ONNX
+// AveragePool.
 func (s *Scope) AvgPool2D(input, destination *Tensor, config Pool2DConfig) (err error) {
 	return s.pool2D("AvgPool2D", input, destination, config, true)
 }
@@ -1440,8 +1523,15 @@ func (s *Scope) pool2D(name string, input, destination *Tensor, config Pool2DCon
 	if input == nil || input.state == nil || destination == nil || destination.state == nil {
 		return state.reject(name, fmt.Errorf("%w: missing input or destination", ErrInvalid))
 	}
-	if err = requireFloat32(name, input, destination); err != nil {
-		return state.reject(name, err)
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+	)
+	if srcStorage.dtype != Float32 && srcStorage.dtype != Float16 {
+		return state.reject(name, fmt.Errorf("%w: %s requires float32 or float16 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
+	}
+	if dstStorage.dtype != srcStorage.dtype {
+		return state.reject(name, fmt.Errorf("%w: %s requires matching tensor dtypes, got %s and %s", ErrInvalid, name, srcStorage.dtype, dstStorage.dtype))
 	}
 	var expectedShape []int64
 	if expectedShape, err = Pool2DShape(input.state.shape, config); err != nil {
@@ -1450,10 +1540,6 @@ func (s *Scope) pool2D(name string, input, destination *Tensor, config Pool2DCon
 	if !slices.Equal(destination.state.shape, expectedShape) {
 		return state.reject(name, fmt.Errorf("%w: destination shape %v must match Pool2D output shape %v", ErrInvalid, destination.state.shape, expectedShape))
 	}
-	var (
-		srcStorage = input.state.storage
-		dstStorage = destination.state.storage
-	)
 	if srcStorage.count > math.MaxUint32 || dstStorage.count > math.MaxUint32 {
 		return state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal Pool2D index range", ErrInvalid))
 	}
@@ -1502,6 +1588,7 @@ func (s *Scope) pool2D(name string, input, destination *Tensor, config Pool2DCon
 	spec.DilationW = uint32(dilW)
 	spec.CountIncludePad = average && config.CountIncludePad
 	spec.Average = average
+	spec.Float16 = srcStorage.dtype == Float16
 	if err = state.commands.encodePool2D(srcStorage.buffer, dstStorage.buffer, spec); err != nil {
 		state.status = scopePoisoned
 		return fmt.Errorf("gpu: encode %s: %w", name, err)
