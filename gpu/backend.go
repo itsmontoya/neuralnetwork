@@ -23,6 +23,8 @@ type commandBuffer interface {
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
 	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, rightDType DType) (err error)
 	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation) (err error)
+	encodeClip(input, destination allocation, minVal, maxVal float32) (err error)
+	encodeLeakyReLU(input, destination allocation, alpha float32) (err error)
 	encodeScale(input, destination allocation, scale float32) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error)
@@ -105,6 +107,14 @@ func (m metalCommandBuffer) encodeElementwise(left, right, destination allocatio
 		second = right.(*device.Buffer)
 	}
 	return m.EncodeElementwise(left.(*device.Buffer), second, destination.(*device.Buffer), operation)
+}
+
+func (m metalCommandBuffer) encodeClip(input, destination allocation, minVal, maxVal float32) (err error) {
+	return m.EncodeTensorClip(input.(*device.Buffer), destination.(*device.Buffer), minVal, maxVal)
+}
+
+func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha float32) (err error) {
+	return m.EncodeTensorLeakyReLU(input.(*device.Buffer), destination.(*device.Buffer), alpha)
 }
 
 func (m metalCommandBuffer) encodeScale(input, destination allocation, scale float32) (err error) {

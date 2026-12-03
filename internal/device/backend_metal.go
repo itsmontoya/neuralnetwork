@@ -410,6 +410,71 @@ func (m *metalBackend) encodeElementwise(scope, left, right, result any, count u
 	return nil
 }
 
+func (m *metalBackend) encodeTensorClip(scope, input, result any, minVal, maxVal float32, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_clip(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.float(minVal),
+		C.float(maxVal),
+		C.uint32_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor clip")
+	}
+	return nil
+}
+
+func (m *metalBackend) encodeTensorLeakyReLU(scope, input, result any, alpha float32, count uint32) (err error) {
+	var (
+		scopeHandle  C.NNMetalScope
+		inputHandle  C.NNMetalBuffer
+		resultHandle C.NNMetalBuffer
+		status       C.int
+	)
+	if scopeHandle, err = m.scopeHandle(scope); err != nil {
+		return err
+	}
+	if inputHandle, err = m.bufferHandle(input); err != nil {
+		return err
+	}
+	if resultHandle, err = m.bufferHandle(result); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status = C.nn_metal_scope_encode_tensor_leaky_relu(
+		scopeHandle,
+		inputHandle,
+		resultHandle,
+		C.float(alpha),
+		C.uint32_t(count),
+	)
+	if status != C.NNMetalStatusSuccess {
+		return m.lastError("encode Metal tensor leaky relu")
+	}
+	return nil
+}
+
 func (m *metalBackend) encodeTensorScale(scope, input, result any, scale float32, count uint32) (err error) {
 	var (
 		scopeHandle  C.NNMetalScope

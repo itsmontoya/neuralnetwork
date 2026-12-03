@@ -67,6 +67,14 @@ func (unavailableBackend) encodeElementwise(any, any, any, any, uint32, Elementw
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorClip(any, any, any, float32, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorLeakyReLU(any, any, any, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorScale(any, any, any, float32, uint32) (err error) {
 	return ErrUnavailable
 }

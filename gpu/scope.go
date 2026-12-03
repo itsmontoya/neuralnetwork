@@ -485,6 +485,82 @@ func (s *Scope) GELUTanh(input, destination *Tensor) (err error) {
 	return s.elementwise("gelu tanh", device.ElementwiseGELUTanh, destination, input)
 }
 
+// Clip records elementwise FP32 clamping min(max(input, minVal), maxVal)
+// into destination while propagating NaN inputs. It uses the shape, Float32,
+// and ownership rules of Scale. minVal may be -Inf and maxVal may be +Inf, but
+// neither bound may be NaN and minVal must not exceed maxVal.
+func (s *Scope) Clip(input, destination *Tensor, minVal, maxVal float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if math.IsNaN(float64(minVal)) || math.IsNaN(float64(maxVal)) || minVal > maxVal {
+		return state.reject("clip", fmt.Errorf("%w: invalid clip bounds [%g, %g]", ErrInvalid, minVal, maxVal))
+	}
+	var srcBuffer, dstBuffer allocation
+	if srcBuffer, dstBuffer, err = s.acquireUnaryFloat32(state, "clip", input, destination); err != nil {
+		return err
+	}
+	if err = state.commands.encodeClip(srcBuffer, dstBuffer, minVal, maxVal); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode clip: %w", err)
+	}
+	return nil
+}
+
+// LeakyReLU records elementwise FP32 leaky rectified linear activation
+// (x > 0 ? x : x * alpha) into destination while propagating NaN inputs. It
+// uses the shape, Float32, and ownership rules of Scale. alpha must be finite
+// (including zero or negative values).
+func (s *Scope) LeakyReLU(input, destination *Tensor, alpha float32) (err error) {
+	var state *scopeState
+	if state, err = s.beginEncoding(); err != nil {
+		return err
+	}
+	defer state.mutex.Unlock()
+
+	if math.IsNaN(float64(alpha)) || math.IsInf(float64(alpha), 0) {
+		return state.reject("leaky relu", fmt.Errorf("%w: leaky relu alpha must be finite, got %g", ErrInvalid, alpha))
+	}
+	var srcBuffer, dstBuffer allocation
+	if srcBuffer, dstBuffer, err = s.acquireUnaryFloat32(state, "leaky relu", input, destination); err != nil {
+		return err
+	}
+	if err = state.commands.encodeLeakyReLU(srcBuffer, dstBuffer, alpha); err != nil {
+		state.status = scopePoisoned
+		return fmt.Errorf("gpu: encode leaky relu: %w", err)
+	}
+	return nil
+}
+
+func (s *Scope) acquireUnaryFloat32(state *scopeState, name string, input, destination *Tensor) (srcBuffer, dstBuffer allocation, err error) {
+	if input == nil || input.state == nil || destination == nil || destination.state == nil {
+		return nil, nil, state.reject(name, fmt.Errorf("%w: missing input or destination", ErrInvalid))
+	}
+	var (
+		srcStorage = input.state.storage
+		dstStorage = destination.state.storage
+	)
+	if srcStorage.dtype != Float32 {
+		return nil, nil, state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, srcStorage.dtype))
+	}
+	if dstStorage.dtype != Float32 {
+		return nil, nil, state.reject(name, fmt.Errorf("%w: %s requires float32 tensors, got %s", ErrInvalid, name, dstStorage.dtype))
+	}
+	if !slices.Equal(input.state.shape, destination.state.shape) {
+		return nil, nil, state.reject(name, fmt.Errorf("%w: tensor shapes differ", ErrInvalid))
+	}
+	if dstStorage.count > math.MaxUint32 {
+		return nil, nil, state.reject(name, fmt.Errorf("%w: tensor element count exceeds the Metal %s index range", ErrInvalid, name))
+	}
+	if err = state.acquire(destination, input); err != nil {
+		return nil, nil, state.reject(name, err)
+	}
+	return srcStorage.buffer, dstStorage.buffer, nil
+}
+
 // Softmax records a numerically stable FP32 softmax along the last axis
 // (len(shape)-1). Operands must be Float32 with identical shapes, contain at
 // most 2³²−1 elements, belong to the scope's device, and not alias each other

@@ -83,6 +83,21 @@ int nn_metal_scope_encode_tensor_elementwise(
 	uint32_t count,
 	uint32_t operation
 );
+int nn_metal_scope_encode_tensor_clip(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float minVal,
+	float maxVal,
+	uint32_t count
+);
+int nn_metal_scope_encode_tensor_leaky_relu(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float alpha,
+	uint32_t count
+);
 int nn_metal_scope_encode_tensor_softmax(
 	NNMetalScope scope,
 	NNMetalBuffer input,

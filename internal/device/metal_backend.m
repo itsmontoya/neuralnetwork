@@ -20,6 +20,7 @@
 #import <Metal/Metal.h>
 
 #include <float.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -55,6 +56,8 @@ typedef enum {
 	NNMetalTensorDiv,
 	NNMetalTensorGELU,
 	NNMetalTensorGELUTanh,
+	NNMetalTensorClip,
+	NNMetalTensorLeakyReLU,
 	NNMetalTensorElementwiseCount,
 } NNMetalTensorElementwiseOperation;
 
@@ -723,6 +726,8 @@ static void nn_metal_initialize_tensor_elementwise(void) {
 			[NNMetalTensorDiv] = @"nn_tensor_div",
 			[NNMetalTensorGELU] = @"nn_tensor_gelu",
 			[NNMetalTensorGELUTanh] = @"nn_tensor_gelu_tanh",
+			[NNMetalTensorClip] = @"nn_tensor_clip",
+			[NNMetalTensorLeakyReLU] = @"nn_tensor_leaky_relu",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorElementwiseCount; i++) {
 			nnMetalTensorElementwisePipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -1778,7 +1783,7 @@ int nn_metal_scope_encode_tensor_elementwise(
 		nn_metal_set_error("metal: encode tensor elementwise operation: invalid handles");
 		return NNMetalStatusError;
 	}
-	if (scopeRecord->committed || operation >= NNMetalTensorElementwiseCount ||
+	if (scopeRecord->committed || operation >= NNMetalTensorClip ||
 		count == 0 || bytes != leftRecord->bytes || bytes != resultRecord->bytes ||
 		(rightRecord != NULL && bytes != rightRecord->bytes) ||
 		leftRecord == resultRecord || rightRecord == resultRecord) {
@@ -1810,6 +1815,102 @@ int nn_metal_scope_encode_tensor_elementwise(
 		if (rightRecord != NULL) {
 			[scopeRecord->retainedResources addObject:rightRecord->value];
 		}
+		[scopeRecord->retainedResources addObject:resultRecord->value];
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_clip(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float minVal,
+	float maxVal,
+	uint32_t count
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+	uint64_t bytes = (uint64_t)count * sizeof(float);
+
+	if (scopeRecord == NULL || inputRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor clip: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || count == 0 || inputRecord == resultRecord ||
+		bytes != inputRecord->bytes || bytes != resultRecord->bytes ||
+		isnan(minVal) || isnan(maxVal) || minVal > maxVal) {
+		nn_metal_set_error("metal: encode tensor clip: invalid state, bounds, alias or buffer length");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[NNMetalTensorClip];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorElementwiseError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor clip");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&minVal length:sizeof(minVal) atIndex:2];
+		[encoder setBytes:&maxVal length:sizeof(maxVal) atIndex:3];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[scopeRecord->retainedResources addObject:inputRecord->value];
+		[scopeRecord->retainedResources addObject:resultRecord->value];
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_leaky_relu(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer result,
+	float alpha,
+	uint32_t count
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+	uint64_t bytes = (uint64_t)count * sizeof(float);
+
+	if (scopeRecord == NULL || inputRecord == NULL || resultRecord == NULL) {
+		nn_metal_set_error("metal: encode tensor leaky relu: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || count == 0 || inputRecord == resultRecord ||
+		bytes != inputRecord->bytes || bytes != resultRecord->bytes ||
+		!isfinite(alpha)) {
+		nn_metal_set_error("metal: encode tensor leaky relu: invalid state, alpha, alias or buffer length");
+		return NNMetalStatusError;
+	}
+
+	pthread_once(&nnMetalTensorElementwiseOnce, nn_metal_initialize_tensor_elementwise);
+	id<MTLComputePipelineState> pipeline = nnMetalTensorElementwisePipelines[NNMetalTensorLeakyReLU];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorElementwiseError);
+		return NNMetalStatusError;
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor leaky relu");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:1];
+		[encoder setBytes:&alpha length:sizeof(alpha) atIndex:2];
+		NSUInteger threadWidth = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+		[encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(threadWidth, 1, 1)];
+		[scopeRecord->retainedResources addObject:inputRecord->value];
 		[scopeRecord->retainedResources addObject:resultRecord->value];
 	}
 	return NNMetalStatusSuccess;
