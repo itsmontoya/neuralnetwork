@@ -22,14 +22,15 @@ type commandBuffer interface {
 	encodeCopy(source, destination allocation) (err error)
 	encodeGatherRows(source, destination allocation, columns uint64, rows []int64, sourceDType, destinationDType DType) (err error)
 	encodeMatMul(left, right, destination allocation, m, n, k uint32, rightTransposed bool, rightDType DType) (err error)
-	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation) (err error)
-	encodeClip(input, destination allocation, minVal, maxVal float32) (err error)
-	encodeLeakyReLU(input, destination allocation, alpha float32) (err error)
+	encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error)
+	encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error)
+	encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error)
+	encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error)
 	encodeScale(input, destination allocation, scale float32) (err error)
 	encodeBroadcast(left, right, destination allocation, operation device.BroadcastOperation, spec device.BroadcastSpec) (err error)
 	encodeSoftmax(input, destination allocation, outer, axisSize, inner uint32) (err error)
 	encodeLayerNorm(input, weight, bias, destination allocation, rows, width uint32, epsilon float32, weightDType, biasDType DType) (err error)
-	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32) (err error)
+	encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error)
 	encodePool2D(input, destination allocation, spec device.Pool2DSpec) (err error)
 	encodeConv2D(input, weights, bias, destination allocation, spec device.Conv2DSpec) (err error)
 	encodeTranspose(input, destination allocation, spec device.TransposeSpec) (err error)
@@ -101,19 +102,38 @@ func (m metalCommandBuffer) encodeGatherRows(source, destination allocation, col
 	return m.EncodeGatherRowsMixed(source.(*device.Buffer), destination.(*device.Buffer), columns, rows, nativeDType)
 }
 
-func (m metalCommandBuffer) encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation) (err error) {
+func (m metalCommandBuffer) encodeElementwise(left, right, destination allocation, operation device.ElementwiseOperation, dtype DType) (err error) {
 	var second *device.Buffer
 	if right != nil {
 		second = right.(*device.Buffer)
 	}
+	if dtype == Float16 {
+		return m.EncodeElementwiseFloat16(left.(*device.Buffer), second, destination.(*device.Buffer), operation)
+	}
 	return m.EncodeElementwise(left.(*device.Buffer), second, destination.(*device.Buffer), operation)
 }
 
-func (m metalCommandBuffer) encodeClip(input, destination allocation, minVal, maxVal float32) (err error) {
+func (m metalCommandBuffer) encodeCast(input, destination allocation, count uint32, srcDType, dstDType DType) (err error) {
+	return m.EncodeTensorCast(
+		input.(*device.Buffer),
+		destination.(*device.Buffer),
+		count,
+		layerNormDTypeTag(srcDType),
+		layerNormDTypeTag(dstDType),
+	)
+}
+
+func (m metalCommandBuffer) encodeClip(input, destination allocation, minVal, maxVal float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorClipFloat16(input.(*device.Buffer), destination.(*device.Buffer), minVal, maxVal)
+	}
 	return m.EncodeTensorClip(input.(*device.Buffer), destination.(*device.Buffer), minVal, maxVal)
 }
 
-func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha float32) (err error) {
+func (m metalCommandBuffer) encodeLeakyReLU(input, destination allocation, alpha float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorLeakyReLUFloat16(input.(*device.Buffer), destination.(*device.Buffer), alpha)
+	}
 	return m.EncodeTensorLeakyReLU(input.(*device.Buffer), destination.(*device.Buffer), alpha)
 }
 
@@ -158,7 +178,21 @@ func layerNormDTypeTag(dtype DType) (tag uint32) {
 	}
 }
 
-func (m metalCommandBuffer) encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32) (err error) {
+func (m metalCommandBuffer) encodeBatchNorm(input, scale, bias, mean, variance, destination allocation, batch, channels, spatial uint32, epsilon float32, dtype DType) (err error) {
+	if dtype == Float16 {
+		return m.EncodeTensorBatchNormFloat16(
+			input.(*device.Buffer),
+			scale.(*device.Buffer),
+			bias.(*device.Buffer),
+			mean.(*device.Buffer),
+			variance.(*device.Buffer),
+			destination.(*device.Buffer),
+			batch,
+			channels,
+			spatial,
+			epsilon,
+		)
+	}
 	return m.EncodeTensorBatchNorm(
 		input.(*device.Buffer),
 		scale.(*device.Buffer),

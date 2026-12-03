@@ -67,11 +67,27 @@ func (unavailableBackend) encodeElementwise(any, any, any, any, uint32, Elementw
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeElementwiseFloat16(any, any, any, any, uint32, ElementwiseOperation) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorCast(any, any, any, uint32, uint32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorClip(any, any, any, float32, float32, uint32) (err error) {
 	return ErrUnavailable
 }
 
+func (unavailableBackend) encodeTensorClipFloat16(any, any, any, float32, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
 func (unavailableBackend) encodeTensorLeakyReLU(any, any, any, float32, uint32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorLeakyReLUFloat16(any, any, any, float32, uint32) (err error) {
 	return ErrUnavailable
 }
 
@@ -92,6 +108,10 @@ func (unavailableBackend) encodeTensorLayerNorm(any, any, any, any, any, uint32,
 }
 
 func (unavailableBackend) encodeTensorBatchNorm(any, any, any, any, any, any, any, uint32, uint32, uint32, float32) (err error) {
+	return ErrUnavailable
+}
+
+func (unavailableBackend) encodeTensorBatchNormFloat16(any, any, any, any, any, any, any, uint32, uint32, uint32, float32) (err error) {
 	return ErrUnavailable
 }
 

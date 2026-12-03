@@ -223,6 +223,87 @@ func (s *Scope) EncodeElementwise(left, right, result *Buffer, operation Element
 	return err
 }
 
+// EncodeElementwiseFloat16 appends a contiguous Float16 Add or ReLU operation
+// into a disjoint Float16 destination buffer.
+func (s *Scope) EncodeElementwiseFloat16(left, right, result *Buffer, operation ElementwiseOperation) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	var unary = operation == ElementwiseReLU
+	if (operation != ElementwiseAdd && operation != ElementwiseReLU) || (unary && right != nil) {
+		return errors.New("device: unsupported float16 elementwise operation or input count")
+	}
+	if err = s.validateBuffer(left, "elementwise float16 input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "elementwise float16 destination"); err != nil {
+		return err
+	}
+	var count = result.bytes / 2
+	if left == result || right == result || left.bytes != result.bytes ||
+		result.bytes%2 != 0 || count == 0 || count > math.MaxUint32 {
+		return errors.New("device: invalid float16 elementwise destination, buffer length or index range")
+	}
+
+	var rightHandle any
+	if !unary {
+		if err = s.validateBuffer(right, "elementwise float16 second input"); err != nil {
+			return err
+		}
+		if right.bytes != result.bytes {
+			return errors.New("device: float16 elementwise second input length differs")
+		}
+		rightHandle = right.handle
+	}
+
+	err = s.runtime.backend.encodeElementwiseFloat16(s.handle, left.handle, rightHandle, result.handle, uint32(count), operation)
+	if err != nil {
+		err = fmt.Errorf("device: encode float16 elementwise operation: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorCast converts count elements between distinct non-quantized
+// floating-point representations (0 = Float32, 1 = Float16, 2 = BFloat16) into
+// a disjoint destination buffer.
+func (s *Scope) EncodeTensorCast(input, result *Buffer, count, srcDType, dstDType uint32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "cast input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "cast destination"); err != nil {
+		return err
+	}
+	if input == result || count == 0 || srcDType > 2 || dstDType > 2 || srcDType == dstDType {
+		return errors.New("device: invalid cast destination, count or dtype pair")
+	}
+	var (
+		srcElemBytes uint64 = 2
+		dstElemBytes uint64 = 2
+	)
+	if srcDType == 0 {
+		srcElemBytes = 4
+	}
+	if dstDType == 0 {
+		dstElemBytes = 4
+	}
+	if uint64(count)*srcElemBytes != input.bytes || uint64(count)*dstElemBytes != result.bytes {
+		return errors.New("device: cast buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorCast(s.handle, input.handle, result.handle, count, srcDType, dstDType); err != nil {
+		err = fmt.Errorf("device: encode tensor cast: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
 // EncodeTensorClip clamps each FP32 element of input to [minVal, maxVal] into
 // a disjoint destination buffer of matching length while propagating NaN inputs.
 func (s *Scope) EncodeTensorClip(input, result *Buffer, minVal, maxVal float32) (err error) {
@@ -239,6 +320,28 @@ func (s *Scope) EncodeTensorClip(input, result *Buffer, minVal, maxVal float32) 
 	}
 	if err = s.runtime.backend.encodeTensorClip(s.handle, input.handle, result.handle, minVal, maxVal, uint32(result.count)); err != nil {
 		err = fmt.Errorf("device: encode tensor clip: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorClipFloat16 clamps each Float16 element of input to [minVal, maxVal]
+// in FP32 and stores Float16 into a disjoint destination buffer of matching length.
+func (s *Scope) EncodeTensorClipFloat16(input, result *Buffer, minVal, maxVal float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if math.IsNaN(float64(minVal)) || math.IsNaN(float64(maxVal)) || minVal > maxVal {
+		return errors.New("device: invalid clip bounds")
+	}
+	var count uint32
+	if count, err = s.validateUnaryFloat16Buffers(input, result, "clip", "clip input", "clip destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorClipFloat16(s.handle, input.handle, result.handle, minVal, maxVal, count); err != nil {
+		err = fmt.Errorf("device: encode tensor clip float16: %w", err)
 		s.fail(err)
 	}
 	return err
@@ -263,6 +366,42 @@ func (s *Scope) EncodeTensorLeakyReLU(input, result *Buffer, alpha float32) (err
 		s.fail(err)
 	}
 	return err
+}
+
+// EncodeTensorLeakyReLUFloat16 applies the leaky rectified linear activation
+// in FP32 to Float16 input and stores Float16 into a disjoint destination buffer.
+func (s *Scope) EncodeTensorLeakyReLUFloat16(input, result *Buffer, alpha float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if math.IsNaN(float64(alpha)) || math.IsInf(float64(alpha), 0) {
+		return errors.New("device: leaky relu alpha must be finite")
+	}
+	var count uint32
+	if count, err = s.validateUnaryFloat16Buffers(input, result, "leaky relu", "leaky relu input", "leaky relu destination"); err != nil {
+		return err
+	}
+	if err = s.runtime.backend.encodeTensorLeakyReLUFloat16(s.handle, input.handle, result.handle, alpha, count); err != nil {
+		err = fmt.Errorf("device: encode tensor leaky relu float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+func (s *Scope) validateUnaryFloat16Buffers(input, result *Buffer, name, inputLabel, resultLabel string) (count uint32, err error) {
+	if err = s.validateBuffer(input, inputLabel); err != nil {
+		return 0, err
+	}
+	if err = s.validateBuffer(result, resultLabel); err != nil {
+		return 0, err
+	}
+	var elems = result.bytes / 2
+	if input == result || input.bytes != result.bytes || result.bytes%2 != 0 || elems == 0 || elems > math.MaxUint32 {
+		return 0, fmt.Errorf("device: invalid float16 %s destination, buffer length or index range", name)
+	}
+	return uint32(elems), nil
 }
 
 func (s *Scope) validateUnaryTensorBuffers(input, result *Buffer, name, inputLabel, resultLabel string) (err error) {
@@ -503,8 +642,70 @@ func (s *Scope) EncodeTensorBatchNorm(input, scale, bias, mean, variance, result
 	return err
 }
 
-// EncodeTensorPool2D appends an FP32 NCHW 2D spatial max or average pooling
-// operation described by spec into a disjoint destination buffer.
+// EncodeTensorBatchNormFloat16 appends stored-statistics batch normalization
+// over Float16 [batch, channels, spatial] activations with FP32 channel
+// parameters, computing in FP32 and storing Float16 into a disjoint destination.
+func (s *Scope) EncodeTensorBatchNormFloat16(input, scale, bias, mean, variance, result *Buffer, batch, channels, spatial uint32, epsilon float32) (err error) {
+	if err = s.lockForEncoding(); err != nil {
+		return err
+	}
+	defer s.mutex.Unlock()
+
+	if err = s.validateBuffer(input, "BatchNorm input"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(scale, "BatchNorm scale"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(bias, "BatchNorm bias"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(mean, "BatchNorm mean"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(variance, "BatchNorm variance"); err != nil {
+		return err
+	}
+	if err = s.validateBuffer(result, "BatchNorm destination"); err != nil {
+		return err
+	}
+	if input == result || scale == result || bias == result || mean == result || variance == result ||
+		batch == 0 || channels == 0 || spatial == 0 || !(epsilon >= 0 && epsilon <= math.MaxFloat32) {
+		return errors.New("device: invalid BatchNorm destination, dimensions or epsilon")
+	}
+	var total = uint64(batch) * uint64(channels)
+	if total > math.MaxUint32 {
+		return errors.New("device: BatchNorm element count exceeds uint32")
+	}
+	total *= uint64(spatial)
+	if total > math.MaxUint32 || input.bytes != total*2 || result.bytes != total*2 {
+		return errors.New("device: BatchNorm float16 input or destination buffer length mismatch")
+	}
+	var paramCount = uint64(channels)
+	if scale.count != paramCount || bias.count != paramCount || mean.count != paramCount || variance.count != paramCount {
+		return errors.New("device: BatchNorm parameter buffer length mismatch")
+	}
+	if err = s.runtime.backend.encodeTensorBatchNormFloat16(
+		s.handle,
+		input.handle,
+		scale.handle,
+		bias.handle,
+		mean.handle,
+		variance.handle,
+		result.handle,
+		batch,
+		channels,
+		spatial,
+		epsilon,
+	); err != nil {
+		err = fmt.Errorf("device: encode tensor BatchNorm float16: %w", err)
+		s.fail(err)
+	}
+	return err
+}
+
+// EncodeTensorPool2D appends an FP32 or Float16 NCHW 2D spatial max or average
+// pooling operation described by spec into a disjoint destination buffer.
 func (s *Scope) EncodeTensorPool2D(input, result *Buffer, spec Pool2DSpec) (err error) {
 	if err = s.lockForEncoding(); err != nil {
 		return err
@@ -540,8 +741,14 @@ func (s *Scope) EncodeTensorPool2D(input, result *Buffer, spec Pool2DSpec) (err 
 		outTotal   = uint64(spec.ChannelsTotal) * outSpatial
 	)
 	if inSpatial > math.MaxUint32 || outSpatial > math.MaxUint32 ||
-		inTotal > math.MaxUint32 || outTotal > math.MaxUint32 ||
-		input.count != inTotal || result.count != outTotal {
+		inTotal > math.MaxUint32 || outTotal > math.MaxUint32 {
+		return errors.New("device: Pool2D input or destination buffer length mismatch")
+	}
+	if spec.Float16 {
+		if input.bytes != inTotal*2 || result.bytes != outTotal*2 {
+			return errors.New("device: Pool2D float16 input or destination buffer length mismatch")
+		}
+	} else if input.count != inTotal || result.count != outTotal {
 		return errors.New("device: Pool2D input or destination buffer length mismatch")
 	}
 	if err = s.runtime.backend.encodeTensorPool2D(s.handle, input.handle, result.handle, spec); err != nil {

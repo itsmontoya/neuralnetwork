@@ -18,6 +18,7 @@ type fakeBackend struct {
 	downloads           atomic.Int32
 	matmuls             atomic.Int32
 	elementwise         atomic.Int32
+	casts               atomic.Int32
 	clips               atomic.Int32
 	leakyReLUs          atomic.Int32
 	scales              atomic.Int32
@@ -214,17 +215,22 @@ func (c *fakeCommandBuffer) encodeMatMul(_, _, _ allocation, _, _, _ uint32, _ b
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeElementwise(_, _, _ allocation, _ device.ElementwiseOperation) (err error) {
+func (c *fakeCommandBuffer) encodeElementwise(_, _, _ allocation, _ device.ElementwiseOperation, _ DType) (err error) {
 	c.backend.elementwise.Add(1)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeClip(_, _ allocation, _, _ float32) (err error) {
+func (c *fakeCommandBuffer) encodeCast(_, _ allocation, _ uint32, _, _ DType) (err error) {
+	c.backend.casts.Add(1)
+	return c.encodeErr
+}
+
+func (c *fakeCommandBuffer) encodeClip(_, _ allocation, _, _ float32, _ DType) (err error) {
 	c.backend.clips.Add(1)
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32) (err error) {
+func (c *fakeCommandBuffer) encodeLeakyReLU(_, _ allocation, _ float32, _ DType) (err error) {
 	c.backend.leakyReLUs.Add(1)
 	return c.encodeErr
 }
@@ -249,7 +255,7 @@ func (c *fakeCommandBuffer) encodeLayerNorm(_, _, _, _ allocation, _, _ uint32, 
 	return c.encodeErr
 }
 
-func (c *fakeCommandBuffer) encodeBatchNorm(_, _, _, _, _, _ allocation, _, _, _ uint32, _ float32) (err error) {
+func (c *fakeCommandBuffer) encodeBatchNorm(_, _, _, _, _, _ allocation, _, _, _ uint32, _ float32, _ DType) (err error) {
 	c.backend.batchNorms.Add(1)
 	return c.encodeErr
 }
