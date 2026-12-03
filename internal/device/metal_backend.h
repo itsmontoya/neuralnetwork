@@ -234,6 +234,14 @@ int nn_metal_scope_encode_tensor_conv2d(
 	NNMetalConv2DParams params,
 	uint32_t weightDType
 );
+int nn_metal_scope_encode_tensor_conv2d_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weights,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	NNMetalConv2DParams params
+);
 typedef struct {
 	uint32_t rank;
 	uint32_t count;

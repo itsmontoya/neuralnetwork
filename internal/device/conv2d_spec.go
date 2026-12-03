@@ -24,4 +24,5 @@ type Conv2DSpec struct {
 	WeightDType uint32
 	BiasDType   uint32
 	HasBias     bool
+	Float16     bool
 }

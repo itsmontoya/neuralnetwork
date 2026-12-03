@@ -759,8 +759,10 @@ func (s *Scope) EncodeTensorPool2D(input, result *Buffer, spec Pool2DSpec) (err 
 }
 
 // EncodeTensorConv2D appends an NCHW 2D cross-correlation described by spec
-// into a disjoint FP32 destination buffer. Weights and optional bias may be
-// Float32 (0), Float16 (1), or BFloat16 (2).
+// into a disjoint FP32 or Float16 destination buffer. For FP32 activations
+// (spec.Float16 == false), weights and optional bias may be Float32 (0),
+// Float16 (1), or BFloat16 (2). For Float16 activations (spec.Float16 == true),
+// weights must be Float16 (1) and optional bias must be Float32 (0) or Float16 (1).
 func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Conv2DSpec) (err error) {
 	if err = s.lockForEncoding(); err != nil {
 		return err
@@ -791,7 +793,8 @@ func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Co
 		spec.StrideH == 0 || spec.StrideW == 0 ||
 		spec.DilationH == 0 || spec.DilationW == 0 ||
 		spec.Groups == 0 || spec.InChannels%spec.Groups != 0 || spec.OutChannels%spec.Groups != 0 ||
-		spec.WeightDType > 2 || (bias != nil && spec.BiasDType > 2) {
+		spec.WeightDType > 2 || (bias != nil && spec.BiasDType > 2) ||
+		(spec.Float16 && (spec.WeightDType != 1 || (bias != nil && spec.BiasDType > 1))) {
 		return errors.New("device: invalid Conv2D destination, dimensions, groups or dtype")
 	}
 	if spec.InH > math.MaxInt32 || spec.InW > math.MaxInt32 ||
@@ -812,8 +815,14 @@ func (s *Scope) EncodeTensorConv2D(input, weights, bias, result *Buffer, spec Co
 		weightTotal        = uint64(spec.OutChannels) * inChannelsPerGroup * kernelSpatial
 	)
 	if inSpatial > math.MaxUint32 || outSpatial > math.MaxUint32 || kernelSpatial > math.MaxUint32 ||
-		inTotal > math.MaxUint32 || outTotal > math.MaxUint32 || weightTotal > math.MaxUint32 ||
-		input.count != inTotal || result.count != outTotal {
+		inTotal > math.MaxUint32 || outTotal > math.MaxUint32 || weightTotal > math.MaxUint32 {
+		return errors.New("device: Conv2D input or destination buffer length mismatch")
+	}
+	if spec.Float16 {
+		if input.bytes != inTotal*2 || result.bytes != outTotal*2 {
+			return errors.New("device: Conv2D float16 input or destination buffer length mismatch")
+		}
+	} else if input.count != inTotal || result.count != outTotal {
 		return errors.New("device: Conv2D input or destination buffer length mismatch")
 	}
 	var weightElemBytes uint64 = 4
