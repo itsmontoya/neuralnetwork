@@ -1596,12 +1596,15 @@ func (s *Scope) pool2D(name string, input, destination *Tensor, config Pool2DCon
 	return nil
 }
 
-// Conv2D records NCHW 2D cross-correlation from FP32 input [N, C, H, W] and
-// Float32, Float16, or BFloat16 weights [M, C/G, kH, kW] with optional bias
-// [M] (nil, or Float32, Float16, or BFloat16) into a disjoint FP32 destination
-// matching Conv2DShape(input.Shape(), weights.Shape(), config). Accumulation is
-// performed in FP32. Destination must not alias input, weights, or bias
-// (including via Tensor.View).
+// Conv2D records NCHW 2D cross-correlation from Float32 or Float16 input
+// [N, C, H, W] and weights [M, C/G, kH, kW] with optional bias [M] into a
+// disjoint destination matching Conv2DShape(input.Shape(), weights.Shape(),
+// config). Input and destination must share the same DType (Float32 or
+// Float16). For Float32 activations, weights and optional bias may be Float32,
+// Float16, or BFloat16. For Float16 activations, weights must be Float16 and
+// optional bias may be Float16 or Float32. Accumulation is performed in FP32
+// and converted to Float16 on store when activations are Float16. Destination
+// must not alias input, weights, or bias (including via Tensor.View).
 func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DConfig) (err error) {
 	var state *scopeState
 	if state, err = s.beginEncoding(); err != nil {
@@ -1612,11 +1615,25 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	if input == nil || input.state == nil || weights == nil || weights.state == nil || destination == nil || destination.state == nil {
 		return state.reject("Conv2D", fmt.Errorf("%w: missing input, weights or destination", ErrInvalid))
 	}
-	if err = requireFloat32("Conv2D", input, destination); err != nil {
-		return state.reject("Conv2D", err)
+	var (
+		inDType  = input.state.storage.dtype
+		dstDType = destination.state.storage.dtype
+	)
+	if inDType != Float32 && inDType != Float16 {
+		return state.reject("Conv2D", fmt.Errorf("%w: Conv2D requires float32 or float16 input and destination, got %s", ErrInvalid, inDType))
 	}
-	var weightDType = weights.state.storage.dtype
-	if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
+	if dstDType != inDType {
+		return state.reject("Conv2D", fmt.Errorf("%w: Conv2D requires matching input and destination dtypes, got %s and %s", ErrInvalid, inDType, dstDType))
+	}
+	var (
+		isFloat16   = inDType == Float16
+		weightDType = weights.state.storage.dtype
+	)
+	if isFloat16 {
+		if weightDType != Float16 {
+			return state.reject("Conv2D", fmt.Errorf("%w: Float16 Conv2D requires Float16 weights, got %s", ErrInvalid, weightDType))
+		}
+	} else if weightDType != Float32 && weightDType != Float16 && weightDType != BFloat16 {
 		return state.reject("Conv2D", fmt.Errorf("%w: Conv2D weights have unsupported dtype %s", ErrInvalid, weightDType))
 	}
 	var expectedShape []int64
@@ -1635,7 +1652,11 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 			return state.reject("Conv2D", fmt.Errorf("%w: Conv2D bias must have shape [%d]", ErrInvalid, weights.state.shape[0]))
 		}
 		biasDType = bias.state.storage.dtype
-		if biasDType != Float32 && biasDType != Float16 && biasDType != BFloat16 {
+		if isFloat16 {
+			if biasDType != Float16 && biasDType != Float32 {
+				return state.reject("Conv2D", fmt.Errorf("%w: Float16 Conv2D bias must be Float16 or Float32, got %s", ErrInvalid, biasDType))
+			}
+		} else if biasDType != Float32 && biasDType != Float16 && biasDType != BFloat16 {
 			return state.reject("Conv2D", fmt.Errorf("%w: Conv2D bias has unsupported dtype %s", ErrInvalid, biasDType))
 		}
 	}
@@ -1695,6 +1716,7 @@ func (s *Scope) Conv2D(input, weights, bias, destination *Tensor, config Conv2DC
 	spec.WeightDType = layerNormDTypeTag(weightDType)
 	spec.BiasDType = layerNormDTypeTag(biasDType)
 	spec.HasBias = bias != nil
+	spec.Float16 = isFloat16
 	if err = state.commands.encodeConv2D(
 		input.state.storage.buffer,
 		weights.state.storage.buffer,
