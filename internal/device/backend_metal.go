@@ -980,15 +980,26 @@ func (m *metalBackend) encodeTensorConv2D(scope, input, weights, bias, result an
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status = C.nn_metal_scope_encode_tensor_conv2d(
-		scopeHandle,
-		inputHandle,
-		weightsHandle,
-		biasHandle,
-		resultHandle,
-		params,
-		C.uint32_t(spec.WeightDType),
-	)
+	if spec.Float16 {
+		status = C.nn_metal_scope_encode_tensor_conv2d_f16(
+			scopeHandle,
+			inputHandle,
+			weightsHandle,
+			biasHandle,
+			resultHandle,
+			params,
+		)
+	} else {
+		status = C.nn_metal_scope_encode_tensor_conv2d(
+			scopeHandle,
+			inputHandle,
+			weightsHandle,
+			biasHandle,
+			resultHandle,
+			params,
+			C.uint32_t(spec.WeightDType),
+		)
+	}
 	if status != C.NNMetalStatusSuccess {
 		return m.lastError("encode Metal tensor Conv2D")
 	}

@@ -459,6 +459,9 @@ typedef enum {
 	NNMetalTensorConv2D1x1F32,
 	NNMetalTensorConv2D1x1F16,
 	NNMetalTensorConv2D1x1BF16,
+	NNMetalTensorConv2DDirectIOF16,
+	NNMetalTensorConv2DImplicitGEMMIOF16,
+	NNMetalTensorConv2D1x1IOF16,
 	NNMetalTensorConv2DCount,
 } NNMetalTensorConv2DPipeline;
 static pthread_once_t nnMetalTensorConv2DOnce = PTHREAD_ONCE_INIT;
@@ -1012,6 +1015,9 @@ static void nn_metal_initialize_tensor_conv2d(void) {
 			[NNMetalTensorConv2D1x1F32] = @"nn_conv2d_1x1_f32",
 			[NNMetalTensorConv2D1x1F16] = @"nn_conv2d_1x1_f16",
 			[NNMetalTensorConv2D1x1BF16] = @"nn_conv2d_1x1_bf16",
+			[NNMetalTensorConv2DDirectIOF16] = @"nn_conv2d_direct_io_f16",
+			[NNMetalTensorConv2DImplicitGEMMIOF16] = @"nn_conv2d_implicit_gemm_io_f16",
+			[NNMetalTensorConv2D1x1IOF16] = @"nn_conv2d_1x1_io_f16",
 		};
 		for (NSUInteger i = 0; i < NNMetalTensorConv2DCount; i++) {
 			nnMetalTensorConv2DPipelines[i] = nn_metal_new_pipeline(library, names[i]);
@@ -3005,6 +3011,145 @@ int nn_metal_scope_encode_tensor_conv2d(
 
 	@autoreleasepool {
 		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor Conv2D");
+		if (encoder == nil) {
+			return NNMetalStatusError;
+		}
+		[encoder setComputePipelineState:pipeline];
+		[encoder setBuffer:inputRecord->value offset:0 atIndex:0];
+		[encoder setBuffer:weightsRecord->value offset:0 atIndex:1];
+		[encoder setBuffer:(biasRecord != NULL ? biasRecord->value : weightsRecord->value) offset:0 atIndex:2];
+		[encoder setBuffer:resultRecord->value offset:0 atIndex:3];
+		[encoder setBytes:&params length:sizeof(params) atIndex:4];
+
+		if (use1x1FastPath) {
+			NSUInteger gridX = ((NSUInteger)inSpatial + 63u) / 64u;
+			NSUInteger gridY = ((NSUInteger)params.outChannels + 31u) / 32u;
+			NSUInteger gridZ = (NSUInteger)params.batch;
+			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else if (useImplicitGEMM) {
+			NSUInteger gridX = ((NSUInteger)gemmN + 63u) / 64u;
+			NSUInteger gridY = ((NSUInteger)gemmM + 31u) / 32u;
+			NSUInteger gridZ = (NSUInteger)params.groups;
+			[encoder dispatchThreadgroups:MTLSizeMake(gridX, gridY, gridZ)
+				threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+		} else {
+			NSUInteger totalNM = (NSUInteger)params.batch * (NSUInteger)params.outChannels;
+			NSUInteger maxTG = MIN((NSUInteger)256, [pipeline maxTotalThreadsPerThreadgroup]);
+			NSUInteger targetX = (params.outH > 1u) ? (NSUInteger)16 : maxTG;
+			NSUInteger tgX = MIN((NSUInteger)params.outW, MIN(targetX, MIN(maxTG, limits.width)));
+			NSUInteger tgY = MIN((NSUInteger)params.outH, MIN(maxTG / tgX, limits.height));
+			NSUInteger tgZ = MIN(totalNM, MIN(maxTG / (tgX * tgY), limits.depth));
+			[encoder dispatchThreads:MTLSizeMake(params.outW, params.outH, totalNM)
+				threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
+		}
+		[scopeRecord->retainedResources addObject:inputRecord->value];
+		[scopeRecord->retainedResources addObject:weightsRecord->value];
+		if (biasRecord != NULL) {
+			[scopeRecord->retainedResources addObject:biasRecord->value];
+		}
+		[scopeRecord->retainedResources addObject:resultRecord->value];
+	}
+	return NNMetalStatusSuccess;
+}
+
+int nn_metal_scope_encode_tensor_conv2d_f16(
+	NNMetalScope scope,
+	NNMetalBuffer input,
+	NNMetalBuffer weights,
+	NNMetalBuffer bias,
+	NNMetalBuffer result,
+	NNMetalConv2DParams params
+) {
+	NNMetalScopeRecord *scopeRecord = nn_metal_scope_record(scope);
+	NNMetalBufferRecord *inputRecord = nn_metal_buffer_record(input);
+	NNMetalBufferRecord *weightsRecord = nn_metal_buffer_record(weights);
+	NNMetalBufferRecord *biasRecord = (bias != NULL) ? nn_metal_buffer_record(bias) : NULL;
+	NNMetalBufferRecord *resultRecord = nn_metal_buffer_record(result);
+
+	if (scopeRecord == NULL || inputRecord == NULL || weightsRecord == NULL || resultRecord == NULL ||
+		(bias != NULL && biasRecord == NULL)) {
+		nn_metal_set_error("metal: encode tensor Conv2D f16: invalid handles");
+		return NNMetalStatusError;
+	}
+	if (scopeRecord->committed || inputRecord == resultRecord || weightsRecord == resultRecord ||
+		(biasRecord != NULL && biasRecord == resultRecord) ||
+		(params.hasBias != 0u) != (biasRecord != NULL) ||
+		params.batch == 0 || params.inChannels == 0 || params.inH == 0 || params.inW == 0 ||
+		params.outChannels == 0 || params.outH == 0 || params.outW == 0 ||
+		params.kernelH == 0 || params.kernelW == 0 ||
+		params.strideH == 0 || params.strideW == 0 ||
+		params.dilationH == 0 || params.dilationW == 0 ||
+		params.groups == 0 || params.inChannels % params.groups != 0 || params.outChannels % params.groups != 0 ||
+		(biasRecord != NULL && params.biasDType > 1u)) {
+		nn_metal_set_error("metal: encode tensor Conv2D f16: invalid state, alias, dimensions, groups or dtype");
+		return NNMetalStatusError;
+	}
+	uint64_t inSpatial = (uint64_t)params.inH * (uint64_t)params.inW;
+	uint64_t outSpatial = (uint64_t)params.outH * (uint64_t)params.outW;
+	uint64_t kernelSpatial = (uint64_t)params.kernelH * (uint64_t)params.kernelW;
+	uint64_t inChannelsPerGroup = (uint64_t)(params.inChannels / params.groups);
+	uint64_t outChannelsPerGroup = (uint64_t)(params.outChannels / params.groups);
+	if (inSpatial > UINT32_MAX || outSpatial > UINT32_MAX || kernelSpatial > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor Conv2D f16: spatial extent exceeds uint32");
+		return NNMetalStatusError;
+	}
+	uint64_t inTotal = (uint64_t)params.batch * (uint64_t)params.inChannels * inSpatial;
+	uint64_t outTotal = (uint64_t)params.batch * (uint64_t)params.outChannels * outSpatial;
+	uint64_t weightTotal = (uint64_t)params.outChannels * inChannelsPerGroup * kernelSpatial;
+	if (inTotal > UINT32_MAX || outTotal > UINT32_MAX || weightTotal > UINT32_MAX) {
+		nn_metal_set_error("metal: encode tensor Conv2D f16: element count exceeds uint32");
+		return NNMetalStatusError;
+	}
+	if (inTotal * sizeof(uint16_t) != inputRecord->bytes ||
+		outTotal * sizeof(uint16_t) != resultRecord->bytes ||
+		weightTotal * sizeof(uint16_t) != weightsRecord->bytes) {
+		nn_metal_set_error("metal: encode tensor Conv2D f16: buffer length mismatch");
+		return NNMetalStatusError;
+	}
+	if (biasRecord != NULL) {
+		uint64_t biasElemBytes = (params.biasDType == 0u) ? sizeof(float) : sizeof(uint16_t);
+		if ((uint64_t)params.outChannels * biasElemBytes != biasRecord->bytes) {
+			nn_metal_set_error("metal: encode tensor Conv2D f16: bias buffer length mismatch");
+			return NNMetalStatusError;
+		}
+	}
+
+	pthread_once(&nnMetalTensorConv2DOnce, nn_metal_initialize_tensor_conv2d);
+	uint64_t gemmM = (uint64_t)params.batch * outSpatial;
+	uint64_t gemmN = outChannelsPerGroup;
+	uint64_t gemmK = inChannelsPerGroup * kernelSpatial;
+	int use1x1FastPath = (
+		params.kernelH == 1u && params.kernelW == 1u &&
+		params.strideH == 1u && params.strideW == 1u &&
+		params.padTop == 0u && params.padLeft == 0u &&
+		params.outH == params.inH && params.outW == params.inW &&
+		params.groups == 1u &&
+		params.outChannels >= 8u && params.inChannels >= 8u && inSpatial >= 8u
+	);
+	int useImplicitGEMM = (!use1x1FastPath && gemmN >= 8u && gemmM >= 8u && gemmK >= 8u);
+	NSUInteger pipelineIndex = NNMetalTensorConv2DDirectIOF16;
+	if (use1x1FastPath) {
+		pipelineIndex = NNMetalTensorConv2D1x1IOF16;
+	} else if (useImplicitGEMM) {
+		pipelineIndex = NNMetalTensorConv2DImplicitGEMMIOF16;
+	}
+	id<MTLComputePipelineState> pipeline = nnMetalTensorConv2DPipelines[pipelineIndex];
+	if (pipeline == nil) {
+		nn_metal_set_error(nnMetalTensorConv2DError);
+		return NNMetalStatusError;
+	}
+
+	MTLSize limits = [nnMetalDevice maxThreadsPerThreadgroup];
+	if (use1x1FastPath || useImplicitGEMM) {
+		if (128u > limits.width || 128u > [pipeline maxTotalThreadsPerThreadgroup]) {
+			nn_metal_set_error("metal: encode tensor Conv2D f16: threadgroup size exceeds Metal limits");
+			return NNMetalStatusError;
+		}
+	}
+
+	@autoreleasepool {
+		id<MTLComputeCommandEncoder> encoder = nn_metal_scope_compute_encoder(scopeRecord, "metal: encode tensor Conv2D f16");
 		if (encoder == nil) {
 			return NNMetalStatusError;
 		}

@@ -138,6 +138,8 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 		wrongBias  = requireTensor(t, dev, 5)
 		outF16     = requireTensorWithDType(t, dev, Float16, 2, 6, 4, 4)
 		inF16      = requireTensorWithDType(t, dev, Float16, 2, 4, 4, 4)
+		inBF16     = requireTensorWithDType(t, dev, BFloat16, 2, 4, 4, 4)
+		outBF16    = requireTensorWithDType(t, dev, BFloat16, 2, 6, 4, 4)
 		otherIn    = requireTensor(t, otherDev, 2, 4, 4, 4)
 		uninitIn   = requireTensor(t, dev, 2, 4, 4, 4)
 		wQ8        = requireTensorWithDType(t, dev, Q8_0, 6, 32)
@@ -158,6 +160,7 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 	requireError(t, bF16.UploadFloat32As(make([]float32, 6)), nil)
 	requireError(t, bBF16.UploadFloat32As(make([]float32, 6)), nil)
 	requireError(t, inF16.UploadFloat32As(make([]float32, 2*4*4*4)), nil)
+	requireError(t, inBF16.UploadFloat32As(make([]float32, 2*4*4*4)), nil)
 	requireError(t, otherIn.Upload(make([]float32, 2*4*4*4)), nil)
 	requireError(t, wrongBias.Upload(make([]float32, 5)), nil)
 	requireError(t, wQ8.UploadFloat32As(make([]float32, 6*32)), nil)
@@ -176,18 +179,54 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 			requireError(t, scope.Close(), nil)
 		}
 	}
-	if backend.conv2Ds.Load() != int32(len(validWeights)*len(validBiases)) {
-		t.Fatalf("encoded conv2D count = %d, want %d", backend.conv2Ds.Load(), len(validWeights)*len(validBiases))
+	// Valid FP16 activation combinations: FP16 weights x nil/FP32/FP16 bias.
+	var validF16Biases = []*Tensor{nil, bF32, bF16}
+	for _, b := range validF16Biases {
+		var scope, err = dev.NewScope()
+		requireError(t, err, nil)
+		requireError(t, scope.Conv2D(inF16, wF16, b, outF16, cfg), nil)
+		requireError(t, scope.Submit(ctx), nil)
+		requireError(t, scope.Wait(ctx), nil)
+		requireError(t, scope.Close(), nil)
+	}
+	if backend.conv2Ds.Load() != int32(len(validWeights)*len(validBiases)+len(validF16Biases)) {
+		t.Fatalf("encoded conv2D count = %d, want %d", backend.conv2Ds.Load(), len(validWeights)*len(validBiases)+len(validF16Biases))
 	}
 
-	// Alias via Tensor.View (matching output shape).
-	var sameIn = requireTensor(t, dev, 1, 2, 4, 4)
-	var sameW = requireTensor(t, dev, 2, 2, 3, 3)
+	// Alias via Tensor.View (matching output shape) for both FP32 and FP16.
+	var (
+		sameIn    = requireTensor(t, dev, 1, 2, 4, 4)
+		sameW     = requireTensor(t, dev, 2, 2, 3, 3)
+		sameInF16 = requireTensorWithDType(t, dev, Float16, 1, 2, 4, 4)
+		sameWF16  = requireTensorWithDType(t, dev, Float16, 2, 2, 3, 3)
+	)
 	requireError(t, sameIn.Upload(make([]float32, 1*2*4*4)), nil)
 	requireError(t, sameW.Upload(make([]float32, 2*2*3*3)), nil)
+	requireError(t, sameInF16.UploadFloat32As(make([]float32, 1*2*4*4)), nil)
+	requireError(t, sameWF16.UploadFloat32As(make([]float32, 2*2*3*3)), nil)
 	var sameInView, vErr = sameIn.View([]int64{1, 2, 4, 4})
 	requireError(t, vErr, nil)
 	defer sameInView.Close()
+	var sameInF16View, vF16Err = sameInF16.View([]int64{1, 2, 4, 4})
+	requireError(t, vF16Err, nil)
+	defer sameInF16View.Close()
+	var sameWF16OutView, wovF16Err = sameWF16.View([]int64{1, 2, 3, 6})
+	requireError(t, wovF16Err, nil)
+	defer sameWF16OutView.Close()
+	var bF16OutView, bvF16Err = bF16.View([]int64{1, 6, 1, 1})
+	requireError(t, bvF16Err, nil)
+	defer bF16OutView.Close()
+	var bF16In = requireTensorWithDType(t, dev, Float16, 1, 6, 1, 1)
+	defer bF16In.Close()
+	requireError(t, bF16In.UploadFloat32As(make([]float32, 6)), nil)
+	var w1x1F16 = requireTensorWithDType(t, dev, Float16, 6, 6, 1, 1)
+	defer w1x1F16.Close()
+	requireError(t, w1x1F16.UploadFloat32As(make([]float32, 36)), nil)
+	var cfgValid1x1 = Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1}
+	var cfgWOut = Conv2DConfig{Strides: [2]int64{1, 1}, Pads: [4]int64{1, 1, 1, 1}, Dilations: [2]int64{1, 1}, Groups: 1}
+	var inForWOut = requireTensorWithDType(t, dev, Float16, 1, 2, 3, 6)
+	defer inForWOut.Close()
+	requireError(t, inForWOut.UploadFloat32As(make([]float32, 1*2*3*6)), nil)
 
 	type errCase struct {
 		name string
@@ -200,6 +239,12 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 		{name: "nil_destination", run: func(s *Scope) error { return s.Conv2D(in, wF32, bF32, nil, cfg) }, want: ErrInvalid},
 		{name: "non_f32_input", run: func(s *Scope) error { return s.Conv2D(inF16, wF32, bF32, out, cfg) }, want: ErrInvalid},
 		{name: "non_f32_destination", run: func(s *Scope) error { return s.Conv2D(in, wF32, bF32, outF16, cfg) }, want: ErrInvalid},
+		{name: "f32_input_f16_weights_f16_destination", run: func(s *Scope) error { return s.Conv2D(in, wF16, nil, outF16, cfg) }, want: ErrInvalid},
+		{name: "f16_input_f32_destination", run: func(s *Scope) error { return s.Conv2D(inF16, wF16, nil, out, cfg) }, want: ErrInvalid},
+		{name: "f16_with_f32_weights", run: func(s *Scope) error { return s.Conv2D(inF16, wF32, nil, outF16, cfg) }, want: ErrInvalid},
+		{name: "f16_with_bf16_weights", run: func(s *Scope) error { return s.Conv2D(inF16, wBF16, nil, outF16, cfg) }, want: ErrInvalid},
+		{name: "f16_with_bf16_bias", run: func(s *Scope) error { return s.Conv2D(inF16, wF16, bBF16, outF16, cfg) }, want: ErrInvalid},
+		{name: "bf16_activations_rejected", run: func(s *Scope) error { return s.Conv2D(inBF16, wBF16, nil, outBF16, cfg) }, want: ErrInvalid},
 		{name: "quantized_weights", run: func(s *Scope) error { return s.Conv2D(in, wQ8, nil, out, cfg) }, want: ErrInvalid},
 		{name: "quantized_bias", run: func(s *Scope) error { return s.Conv2D(in, wF32, bQ4, out, cfg) }, want: ErrInvalid},
 		{name: "wrong_destination_shape", run: func(s *Scope) error { return s.Conv2D(in, wF32, bF32, wrongOut, cfg) }, want: ErrInvalid},
@@ -207,6 +252,10 @@ func Test_Scope_Conv2D_Validation(t *testing.T) {
 		{name: "invalid_config", run: func(s *Scope) error { return s.Conv2D(in, wF32, bF32, out, Conv2DConfig{}) }, want: ErrInvalid},
 		{name: "direct_input_alias", run: func(s *Scope) error { return s.Conv2D(sameIn, sameW, nil, sameIn, cfg) }, want: ErrInvalid},
 		{name: "view_input_alias", run: func(s *Scope) error { return s.Conv2D(sameIn, sameW, nil, sameInView, cfg) }, want: ErrInvalid},
+		{name: "f16_direct_input_alias", run: func(s *Scope) error { return s.Conv2D(sameInF16, sameWF16, nil, sameInF16, cfg) }, want: ErrInvalid},
+		{name: "f16_view_input_alias", run: func(s *Scope) error { return s.Conv2D(sameInF16, sameWF16, nil, sameInF16View, cfg) }, want: ErrInvalid},
+		{name: "f16_view_weights_alias", run: func(s *Scope) error { return s.Conv2D(inForWOut, sameWF16, nil, sameWF16OutView, cfgWOut) }, want: ErrInvalid},
+		{name: "f16_view_bias_alias", run: func(s *Scope) error { return s.Conv2D(bF16In, w1x1F16, bF16, bF16OutView, cfgValid1x1) }, want: ErrInvalid},
 		{name: "cross_device_input", run: func(s *Scope) error { return s.Conv2D(otherIn, wF32, bF32, out, cfg) }, want: ErrInvalid},
 		{name: "uninitialized_input", run: func(s *Scope) error { return s.Conv2D(uninitIn, wF32, bF32, out, cfg) }, want: ErrUninitialized},
 	}
